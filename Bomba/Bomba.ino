@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.23-R1 - RA-02 (OPERACIONAL / TECLADO / TIMER AJUSTAVEL) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.24-R1 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
@@ -15,7 +15,8 @@
   2 pacotes VAZIO separados por pelo menos 8s e LoRa recente.
   O Python tambem pode enviar /nivel ... e /ligar pelo Telegram.
   A bomba so pode ligar com nivel RECENTE (LoRa ou Python) e nao CHEIO.
-  Enquanto ligada exige renovacao de nivel a cada 90 segundos.
+  Durante o bombeamento, falha de nivel por 90s gera AVISO, sem desligar.
+  Nova partida continua exigindo nivel recente.
 
   Atualizacao GitHub: clientes HTTPS separados; nenhum envio ao Telegram
   enquanto o arquivo BIN esta aberto. Suporta nova tentativa controlada
@@ -51,6 +52,12 @@
   funcionamento a seco / sobretensao sao indispensaveis. O software e
   os 35 minutos NAO substituem essas protecoes. Validar com carga isolada.
 */
+
+// V51.24-R1: Removida APENAS a parada automatica por 90s sem nivel durante
+// bombeamento. Mantidos bloqueio de nova partida sem nivel recente, parada
+// ao receber CHEIO, timer de 5 a 35 min, watchdog, Wi-Fi, comando manual,
+// LoRa, OTA assinada e credenciais via NVS.
+// O timer NAO substitui boia maxima e protecao contra funcionamento a seco.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -90,6 +97,9 @@ static const uint8_t PIN_SCK = 5, PIN_MISO = 18, PIN_MOSI = 19;
 static const uint32_t REINICIAR_RADIO_SEM_PACOTES_MS = 120000UL;
 static const uint32_t INTERVALO_RECUPERACAO_RADIO_MS = 120000UL;
 static const uint8_t MAX_RECUPERACOES_RADIO = 3;
+// 90 s valem para VALIDAR novas partidas e mostrar nivel/sinal antigo.
+// Uma bomba JA LIGADA nao desliga apenas por falta de atualizacao LoRa/Python.
+// O timer e as protecoes fisicas independentes continuam indispensaveis.
 static const uint32_t MAX_IDADE_NIVEL_MS = 90000UL;
 
 // Partida autonoma exige /auto autenticado, 2 NOVOS VAZIO separados por 8 s,
@@ -152,7 +162,7 @@ static volatile bool sequenciaDesligamento = false;
 static volatile bool travaSeguranca = false;
 static volatile bool bloqueioOTA = false;
 static volatile bool tripAssincrono = false;
-static volatile uint8_t motivoTrip = 0; // 1 timer; 2 loop; 3 OTA; 4 WiFi; 5 nivel
+static volatile uint8_t motivoTrip = 0; // 1 timer; 2 loop; 3 OTA; 4 WiFi
 static volatile uint32_t inicioMotorMs = 0;
 static volatile uint32_t ultimoLoopMs = 0;
 static volatile uint32_t ultimoWifiOkMs = 0;
@@ -210,6 +220,9 @@ static bool primeiroPacoteCapturado = false;
 static String primeiroPacoteTexto = "";
 static volatile uint32_t statusGrupoProcessados = 0;
 static volatile bool telegramSincronizado = false;
+// Alerta sem desligamento: apenas uma notificacao por episodio de sinal antigo.
+// Controlado no loop principal, sem uso de rede na tarefa de seguranca.
+static bool avisoNivelAntigoEnviado = false;
 
 const char* descreverMotivoBoot() {
   switch (esp_reset_reason()) {
@@ -354,9 +367,12 @@ void tarefaSeguranca(void *arg) {
       const bool loopParado = (uint32_t)(agora - ultimoLoopMs) > LIMITE_LOOP_PARADO_MS;
       const bool semWifi = ultimoWifiOkMs == 0 ||
                             (uint32_t)(agora - ultimoWifiOkMs) >= LIMITE_SEM_WIFI_MS;
-      const bool semNivel = ultimoNivelAtualizadoMs == 0 ||
-                            (uint32_t)(agora - ultimoNivelAtualizadoMs) > MAX_IDADE_NIVEL_MS;
-      if (tempo || loopParado || bloqueioOTA || semWifi || semNivel) {
+      // IMPORTANTE: perda de nivel/LoRa nao e motivo de parada durante um
+      // ciclo ja iniciado. A validade do nivel continua obrigatoria na
+      // partida e o sinal CHEIO recebido continua desligando imediatamente.
+      // Protecao contra transbordamento e trabalho a seco exigem circuitos
+      // fisicos independentes do ESP32 (timer sozinho nao e suficiente).
+      if (tempo || loopParado || bloqueioOTA || semWifi) {
         portENTER_CRITICAL(&motorMux);
         // Nao criar disparo falso se o loop ja executou parada normal.
         if (motorLigado) {
@@ -368,7 +384,7 @@ void tarefaSeguranca(void *arg) {
           travaSeguranca = true;
           autoLoRaArmado = false;
           motivoTrip = tempo ? 1 : (loopParado ? 2 :
-                        (bloqueioOTA ? 3 : (semWifi ? 4 : 5)));
+                        (bloqueioOTA ? 3 : 4));
           tripAssincrono = true;
           sequenciaDesligamento = false;
         }
@@ -380,13 +396,27 @@ void tarefaSeguranca(void *arg) {
 }
 
 void supervisionar() {
+  // Falta de pacotes LoRa ou nivel do Python nao interrompe um bombeamento
+  // ja iniciado. Avisar apenas UMA vez enquanto o sinal estiver antigo.
+  // Nao emitir do watchdog/tarefa de seguranca para preservar tempo real.
+  if (motorLigado && !nivelRecente()) {
+    if (!avisoNivelAntigoEnviado) {
+      avisoNivelAntigoEnviado = true;
+      enfileirar(TG_PRIVADO,
+        "AVISO: nivel sem atualizacao ha mais de 90 s. Bomba permanece ligada "
+        "ate o timer ou outro corte. Confirme as boias fisicas. /diagnostico");
+      Serial.println("[NIVEL] Sinal antigo durante bombeamento; motor segue pelo timer/protecoes.");
+    }
+  } else {
+    avisoNivelAntigoEnviado = false;
+  }
   if (tripAssincrono) {
     uint8_t motivo = motivoTrip;
     tripAssincrono = false;
     ultimaRazao = motivo == 1 ? "TIMER MAXIMO" :
                   (motivo == 2 ? "LOOP SEM RESPOSTA" :
                   (motivo == 3 ? "OTA" :
-                  (motivo == 4 ? "WIFI DESCONECTADO 90S" : "NIVEL SEM ATUALIZACAO 90S")));
+                  (motivo == 4 ? "WIFI DESCONECTADO 90S" : "FALHA DE SEGURANCA")));
     Serial.println("[SEGURANCA] Parada: " + ultimaRazao);
     // No Telegram, manter apenas o relatorio simples solicitado.
     notificar(relatorio());
@@ -417,7 +447,9 @@ String relatorioFormatado(const String &titulo, bool incluirBoot) {
   s += "⏱️ <b>TIMER PADRAO:</b> " + String(timerEscolhidoMs / 60000UL) + " min\n";
   s += "------------------------------------------\n";
   if (ligada) {
-    s += "💧 <b>CAIXA:</b> Enchendo a caixa 💧\n";
+    s += "💧 <b>CAIXA:</b> Bombeamento em andamento 💧\n";
+    if (!nivelRecente())
+      s += "⚠️ <b>NIVEL:</b> SEM ATUALIZACAO (sem corte por LoRa)\n";
   } else if (nivelCaixa == NIVEL_CHEIO) {
     s += "💧 <b>CAIXA:</b> Caixa cheia ✅\n";
   } else if (nivelCaixa == NIVEL_MEIO) {
@@ -459,7 +491,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.23-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.24-R1", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -468,7 +500,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.23-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.24-R1 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -477,6 +509,7 @@ String diagnostico() {
   s += "Inicio/falhas/recuperacoes: " + String(tentativasRadio) + "/" +
        String(falhasRadio) + "/" + String(recuperacoesRadio) + "\n";
   s += "Nivel recente: " + String(nivelRecente() ? "SIM" : "NAO") + "\n";
+  s += "Sem sinal por 90s: AVISO (sem desligamento; partida exige nivel recente)\n";
   s += "Auto LoRa: " + String(PARTIDA_AUTOMATICA_LORA ? "DISPONIVEL" : "DESATIVADO") +
        " | Armado: " + String(autoLoRaArmado ? "SIM" : "NAO (use /auto)") + "\n";
   s += "Ultima OTA: " + lerUltimoErroOTA() + "\n";
@@ -1389,7 +1422,7 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.23-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.24-R1 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
