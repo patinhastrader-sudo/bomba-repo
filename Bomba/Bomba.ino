@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.19 - RA-02 (OPERACIONAL / TECLADO / TIMER AJUSTAVEL) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.21-R1 - RA-02 (OPERACIONAL / TECLADO / TIMER AJUSTAVEL) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
@@ -81,9 +81,11 @@ static const char* TG_PRIVADO = "361084988";
 static const char* BIN_GITHUB =
   "https://raw.githubusercontent.com/patinhastrader-sudo/bomba-repo/main/Bomba.ino.bin";
 
-// RADIO: mesmos fios ESP32 da V50.45 / V51.07.
-static const uint8_t PIN_NSS = 5, PIN_RST = 14, PIN_DIO0 = 22;
-static const uint8_t PIN_SCK = 18, PIN_MISO = 19, PIN_MOSI = 23;
+// RADIO RA-02: nova ligacao informada em 28/11/2026.
+// ATENCAO: GPIO5 e pino de strapping no ESP32; verificar boot com o
+// modulo conectado. Nunca ligar o RA-02 em 5V.
+static const uint8_t PIN_NSS = 22, PIN_RST = 32, PIN_DIO0 = 23;
+static const uint8_t PIN_SCK = 5, PIN_MISO = 18, PIN_MOSI = 19;
 static const uint32_t REINICIAR_RADIO_SEM_PACOTES_MS = 120000UL;
 static const uint32_t INTERVALO_RECUPERACAO_RADIO_MS = 120000UL;
 static const uint8_t MAX_RECUPERACOES_RADIO = 3;
@@ -112,17 +114,20 @@ static const uint32_t INTERVALO_REENVIO_429_MS = 30000UL;
 
 // O teclado antigo do Telegram persiste no aplicativo ate o bot substitui-lo.
 // Enviar este teclado apenas no privado; remover teclados antigos no grupo.
-// Todos estes botoes possuem tratamento real em tratarComando().
+// Todos os botoes abaixo possuem tratamento em tratarComando().
+// /confirmar_ota NAO aparece no teclado persistente: digitar ao confirmar.
 static const char* TECLADO_PRIVADO = R"KBD({"keyboard":[
  ["/ligar","/desligar"],
  ["/status","/diagnostico"],
  ["/auto","/manual"],
  ["-5 min","+5 min"],
  ["/rearmar","/lora"],
- ["/atualizar","/confirmar_ota"],
+ ["/atualizar"],
  ["/cancelar_ota"]
  ],"resize_keyboard":true,"is_persistent":true})KBD";
 static const char* REMOVER_TECLADO_GRUPO = R"KBD({"remove_keyboard":true})KBD";
+// Somente a PRIMEIRA notificacao ao grupo pede para remover teclado antigo.
+static bool tecladoGrupoRemovido = false; // Exclusivo da tarefa de rede.
 
 struct MsgRede { char chat[24]; char texto[1024]; };
 struct ComandoRede { char chat[24]; char texto[80]; uint32_t recebidoMs; };
@@ -135,6 +140,8 @@ static portMUX_TYPE motorMux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE otaTextoMux = portMUX_INITIALIZER_UNLOCKED;
 
 static volatile bool motorLigado = false;
+// Intertravamento durante sequencia normal de parada (50 ms fora do lock).
+static volatile bool sequenciaDesligamento = false;
 static volatile bool travaSeguranca = false;
 static volatile bool bloqueioOTA = false;
 static volatile bool tripAssincrono = false;
@@ -226,6 +233,10 @@ bool nivelRecente() {
 // ====== ENFILEIRAMENTO ======
 bool enfileirar(const char* chat, const String &texto) {
   if (!filaSaida) return false;
+  if (texto.length() >= sizeof(MsgRede::texto)) {
+    Serial.println("[REDE] mensagem maior que MsgRede; envio recusado sem truncar");
+    return false;
+  }
   MsgRede m = {};
   snprintf(m.chat, sizeof(m.chat), "%s", chat);
   texto.toCharArray(m.texto, sizeof(m.texto));
@@ -238,12 +249,16 @@ bool enfileirar(const char* chat, const String &texto) {
 void notificar(const String &texto) { enfileirar(TG_GRUPO, texto); }
 
 // ====== RELES / FALHA SEGURA ======
+// PARADA IMEDIATA: para watchdog, falha, OTA e inicializacao.
+// Nao espera 50 ms; nunca bloquear a tarefa de seguranca.
 void desligarSaidas() {
   portENTER_CRITICAL(&motorMux);
+  sequenciaDesligamento = true;
   digitalWrite(PIN_LIGAR, HIGH);
   digitalWrite(PIN_FREIO, LOW);
   motorLigado = false;
   inicioMotorMs = 0;
+  sequenciaDesligamento = false;
   portEXIT_CRITICAL(&motorMux);
 }
 
@@ -258,7 +273,7 @@ bool loraRecenteParaAuto() {
 }
 bool permiteLigar() {
   return PERMITIR_ACIONAMENTO_FISICO &&
-         !motorLigado && !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
+         !motorLigado && !sequenciaDesligamento && !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
          wifiRecenteParaPartida() && nivelRecente() &&
          nivelCaixa != NIVEL_INDEFINIDO && nivelCaixa != NIVEL_CHEIO;
 }
@@ -266,11 +281,27 @@ bool permiteLigar() {
 String relatorio();
 String diagnostico();
 
+// PARADA NORMAL: libera GPIO26, aguarda 50 ms para contato do contator
+// abrir, e so depois desativa o auxiliar GPIO27. O intervalo NAO fica
+// dentro da secao critica. Nao usar esta rotina para parada de emergencia.
 void desligarBomba(const String &motivo, bool notificarGrupo = true) {
-  bool estavaLigada = motorLigado;
-  // Nao religar por pacotes VAZIO apos CHEIO, timer ou parada manual.
+  bool estavaLigada = false;
   autoLoRaArmado = false;
-  desligarSaidas();
+  portENTER_CRITICAL(&motorMux);
+  estavaLigada = motorLigado;
+  sequenciaDesligamento = true; // impedir nova partida ate terminar a parada
+  digitalWrite(PIN_LIGAR, HIGH);  // primeiro: retirar comando do motor
+  motorLigado = false;
+  inicioMotorMs = 0;
+  portEXIT_CRITICAL(&motorMux);
+
+  if (estavaLigada) delay(50); // APENAS parada normal e com motor antes ligado
+
+  portENTER_CRITICAL(&motorMux);
+  digitalWrite(PIN_FREIO, LOW); // depois: baixar o rele auxiliar
+  sequenciaDesligamento = false;
+  portEXIT_CRITICAL(&motorMux);
+
   ultimaRazao = motivo;
   if (estavaLigada && notificarGrupo) notificar(relatorio());
   Serial.println("[MOTOR] DESLIGADA: " + motivo);
@@ -290,7 +321,7 @@ void ligarBomba() {
   }
   portENTER_CRITICAL(&motorMux);
   bool pode = PERMITIR_ACIONAMENTO_FISICO && !motorLigado &&
-              !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
+              !sequenciaDesligamento && !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
               ultimoWifiOkMs != 0 &&
               (uint32_t)(millis() - ultimoWifiOkMs) <= 5000UL &&
               nivelRecente() && nivelCaixa != NIVEL_INDEFINIDO &&
@@ -320,15 +351,20 @@ void tarefaSeguranca(void *arg) {
                             (uint32_t)(agora - ultimoNivelAtualizadoMs) > MAX_IDADE_NIVEL_MS;
       if (tempo || loopParado || bloqueioOTA || semWifi || semNivel) {
         portENTER_CRITICAL(&motorMux);
-        digitalWrite(PIN_LIGAR, HIGH);
-        digitalWrite(PIN_FREIO, LOW);
-        motorLigado = false;
-        inicioMotorMs = 0;
-        travaSeguranca = true;
-        autoLoRaArmado = false;
-        motivoTrip = tempo ? 1 : (loopParado ? 2 :
-                      (bloqueioOTA ? 3 : (semWifi ? 4 : 5)));
-        tripAssincrono = true;
+        // Nao criar disparo falso se o loop ja executou parada normal.
+        if (motorLigado) {
+          sequenciaDesligamento = true;
+          digitalWrite(PIN_LIGAR, HIGH); // parada de emergencia: imediata
+          digitalWrite(PIN_FREIO, LOW);
+          motorLigado = false;
+          inicioMotorMs = 0;
+          travaSeguranca = true;
+          autoLoRaArmado = false;
+          motivoTrip = tempo ? 1 : (loopParado ? 2 :
+                        (bloqueioOTA ? 3 : (semWifi ? 4 : 5)));
+          tripAssincrono = true;
+          sequenciaDesligamento = false;
+        }
         portEXIT_CRITICAL(&motorMux);
       }
     }
@@ -347,7 +383,7 @@ void supervisionar() {
     Serial.println("[SEGURANCA] Parada: " + ultimaRazao);
     // No Telegram, manter apenas o relatorio simples solicitado.
     notificar(relatorio());
-    enfileirar(TG_PRIVADO, "ALERTA PRIVADO: " + ultimaRazao + ". " + diagnostico());
+    enfileirar(TG_PRIVADO, "ALERTA PRIVADO: " + ultimaRazao + ". Consulte /diagnostico.");
   }
   // Defesa adicional se a tarefa de seguranca demorar a executar.
   if (motorLigado && (uint32_t)(millis() - inicioMotorMs) >= timerEscolhidoMs) {
@@ -367,7 +403,10 @@ String relatorioFormatado(const String &titulo, bool incluirBoot) {
   s += "------------------------------------------\n";
   if (incluirBoot) s += "🔍 <b>BOOT:</b> " + motivoBoot + "\n";
   s += ligada ? "🔋 <b>BOMBA:</b> LIGADA ✅\n" : "🔋 <b>BOMBA:</b> DESLIGADA 🛑\n";
-  s += modoManual ? "⚙️ <b>MODO:</b> MANUAL\n" : "⚙️ <b>MODO:</b> AUTOMATICO 🤖\n";
+  if (modoManual) s += "⚙️ <b>MODO:</b> MANUAL\n";
+  else if (autoLoRaArmado && PARTIDA_AUTOMATICA_LORA)
+    s += "⚙️ <b>MODO:</b> AUTOMATICO (ARMADO) 🤖\n";
+  else s += "⚙️ <b>MODO:</b> AUTOMATICO (DESARMADO) 🤖\n";
   s += "⏱️ <b>TIMER PADRAO:</b> " + String(timerEscolhidoMs / 60000UL) + " min\n";
   s += "------------------------------------------\n";
   if (ligada) {
@@ -413,7 +452,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.19-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.21-R1", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -422,7 +461,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.19-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.21-R1 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -446,6 +485,8 @@ String diagnostico() {
   s += "Reset: " + motivoBoot + " (" + String((int)esp_reset_reason()) + ")\n";
   s += "Status processados no grupo: " + String(statusGrupoProcessados) + "\n";
   s += "WiFi IP: " + WiFi.localIP().toString() + "\n";
+  s += "Sketch: " + String(ESP.getSketchSize()) + " bytes"
+       " | Espaco OTA livre aprox.: " + String(ESP.getFreeSketchSpace()) + " bytes\n";
   s += "Uptime s: " + String(millis()/1000UL);
   return s;
 }
@@ -768,12 +809,20 @@ bool enviarTelegramHTTPS(const MsgRede &m, int *codigoHTTP = nullptr) {
   const String url = String("https://api.telegram.org/bot") + TG_TOKEN + "/sendMessage";
   if (!http.begin(tls, url)) return false;
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  const char* teclado = (strcmp(m.chat, TG_PRIVADO) == 0) ?
-      TECLADO_PRIVADO : REMOVER_TECLADO_GRUPO;
-  const String corpo = "chat_id=" + String(m.chat) +
-      "&parse_mode=HTML&text=" + encodeURL(String(m.texto)) +
-      "&reply_markup=" + encodeURL(String(teclado));
+  const bool ehPrivado = strcmp(m.chat, TG_PRIVADO) == 0;
+  const bool removerTeclado = strcmp(m.chat, TG_GRUPO) == 0 &&
+                              !tecladoGrupoRemovido;
+  String corpo = "chat_id=" + String(m.chat) +
+      "&parse_mode=HTML&text=" + encodeURL(String(m.texto));
+  if (ehPrivado) {
+    corpo += "&reply_markup=" + encodeURL(String(TECLADO_PRIVADO));
+  } else if (removerTeclado) {
+    // Apenas UMA VEZ a cada boot: nao interferir em outros teclados do grupo
+    // em todas as notificacoes subsequentes.
+    corpo += "&reply_markup=" + encodeURL(String(REMOVER_TECLADO_GRUPO));
+  }
   int resp = http.POST(corpo);
+  if (resp == 200 && removerTeclado) tecladoGrupoRemovido = true;
   if (codigoHTTP) *codigoHTTP = resp;
   http.end();
   return resp == 200;
@@ -1318,7 +1367,7 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.19-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.21-R1 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
