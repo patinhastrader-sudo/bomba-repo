@@ -1,8 +1,8 @@
 /*
-  BOMBA V51.18 - RA-02 (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.19 - RA-02 (OPERACIONAL / TECLADO / TIMER AJUSTAVEL) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
-  Versao de migracao/teste: MOTOR FISICAMENTE BLOQUEADO; boias continuam essenciais.
+  Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
   No grupo: mensagens operacionais com pacotes/RSSI, sem SPI/diagnostico.
   No privado: /diagnostico inclui informacoes de radio, falhas e OTA.
 
@@ -89,16 +89,20 @@ static const uint32_t INTERVALO_RECUPERACAO_RADIO_MS = 120000UL;
 static const uint8_t MAX_RECUPERACOES_RADIO = 3;
 static const uint32_t MAX_IDADE_NIVEL_MS = 90000UL;
 
-// NAO habilitar a partida automatica por LoRa sem teste da comunicacao
-// e protecao fisica. O modo AUTO pode permanecer gerenciado pelo Python.
-static const bool PARTIDA_AUTOMATICA_LORA = false;
+// Partida autonoma exige /auto autenticado, 2 NOVOS VAZIO separados por 8 s,
+// nivel/Wi-Fi recentes, timer e segurancas livres. NUNCA parte no boot.
+// Se nao houver boia de corte independente, DESATIVE o acionamento fisico.
+static const bool PARTIDA_AUTOMATICA_LORA = true;
 
-// MUDE SOMENTE APOS PROTEGER O MOTOR COM BOIAS/SENSORES FISICOS.
-static const bool PERMITIR_ACIONAMENTO_FISICO = false; // APENAS COM PROTECAO FISICA INDEPENDENTE
+// Somente para instalacao COM boia de corte maximo e protecao contra seco.
+static const bool PERMITIR_ACIONAMENTO_FISICO = true; // APENAS COM PROTECAO FISICA INDEPENDENTE
 
 static const uint8_t PIN_LIGAR = 26; // Rele ativo em LOW; desligado HIGH
 static const uint8_t PIN_FREIO = 27; // HIGH ao ligar; LOW desligado
+// O timer configuravel nunca ultrapassa o teto de seguranca historico: 35 min.
 static const uint32_t TIMER_MAXIMO_PERMITIDO_MS = 35UL * 60000UL;
+static const uint32_t TIMER_MINIMO_PERMITIDO_MS = 5UL * 60000UL;
+static const uint32_t PASSO_TIMER_MS = 5UL * 60000UL;
 static const uint32_t LIMITE_LOOP_PARADO_MS = 5000UL;
 static const uint32_t LIMITE_SEM_WIFI_MS = 90000UL; // sem canal de /desligar
 static const uint32_t PRAZO_CONFIRMA_OTA_MS = 60000UL;
@@ -106,11 +110,27 @@ static const uint8_t MAX_TENTATIVAS_TELEGRAM = 5;
 static const uint32_t INTERVALO_REENVIO_TELEGRAM_MS = 3000UL;
 static const uint32_t INTERVALO_REENVIO_429_MS = 30000UL;
 
+// O teclado antigo do Telegram persiste no aplicativo ate o bot substitui-lo.
+// Enviar este teclado apenas no privado; remover teclados antigos no grupo.
+// Todos estes botoes possuem tratamento real em tratarComando().
+static const char* TECLADO_PRIVADO = R"KBD({"keyboard":[
+ ["/ligar","/desligar"],
+ ["/status","/diagnostico"],
+ ["/auto","/manual"],
+ ["-5 min","+5 min"],
+ ["/rearmar","/lora"],
+ ["/atualizar","/confirmar_ota"],
+ ["/cancelar_ota"]
+ ],"resize_keyboard":true,"is_persistent":true})KBD";
+static const char* REMOVER_TECLADO_GRUPO = R"KBD({"remove_keyboard":true})KBD";
+
 struct MsgRede { char chat[24]; char texto[1024]; };
 struct ComandoRede { char chat[24]; char texto[80]; uint32_t recebidoMs; };
 static QueueHandle_t filaSaida = nullptr;
 static QueueHandle_t filaComandos = nullptr;
 static Preferences prefs;
+static Preferences prefsTimer;
+static bool prefsTimerPronta = false;
 static portMUX_TYPE motorMux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE otaTextoMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -393,7 +413,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.18-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.19-R1", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -402,7 +422,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.18-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.19-R1 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -415,6 +435,8 @@ String diagnostico() {
        " | Armado: " + String(autoLoRaArmado ? "SIM" : "NAO (use /auto)") + "\n";
   s += "Ultima OTA: " + lerUltimoErroOTA() + "\n";
   s += "Acionamento: " + String(PERMITIR_ACIONAMENTO_FISICO ? "HABILITADO" : "MODO TESTE") + "\n";
+  s += "Timer configurado: " + String(timerEscolhidoMs / 60000UL) +
+       " min (persistente: " + String(prefsTimerPronta ? "SIM" : "NAO") + ")\n";
   s += "Protecao: " + String(travaSeguranca ? "TRAVADA" : "LIVRE") + "\n";
   s += "OTA: " + String(bloqueioOTA ? "BLOQUEADA P/ ATUALIZACAO" : "LIBERADA") + "\n";
   s += "Nivel recebido: " + String((int)nivelCaixa) + "\n";
@@ -567,6 +589,33 @@ void supervisionarRadio() {
   iniciarRadio();
 }
 
+// Muda o timer em PASSOS DE 5 MINUTOS, apenas com a bomba parada.
+// O teto historico de 35 min e mantido como limite de seguranca.
+// Salva apenas quando ha mudanca, em NVS separada do lastTG.
+void ajustarTimer5Min(bool aumentar, const char* chat) {
+  if (motorLigado || bloqueioOTA || otaEmCurso || otaGithubSolicitada) {
+    enfileirar(chat, "Timer so pode mudar com a bomba parada e sem OTA em andamento.");
+    return;
+  }
+  const uint32_t atual = timerEscolhidoMs;
+  if (aumentar && atual >= TIMER_MAXIMO_PERMITIDO_MS) {
+    enfileirar(chat, "Limite maximo de seguranca: 35 min. O timer nao foi alterado.");
+    return;
+  }
+  if (!aumentar && atual <= TIMER_MINIMO_PERMITIDO_MS) {
+    enfileirar(chat, "Limite minimo: 5 min. O timer nao foi alterado.");
+    return;
+  }
+  const uint32_t novo = aumentar ? atual + PASSO_TIMER_MS : atual - PASSO_TIMER_MS;
+  if (novo < TIMER_MINIMO_PERMITIDO_MS || novo > TIMER_MAXIMO_PERMITIDO_MS ||
+      !prefsTimerPronta || prefsTimer.putUInt("limiteMin", novo / 60000UL) != sizeof(uint32_t)) {
+    enfileirar(chat, "Nao foi possivel salvar o novo timer na NVS. Nenhuma alteracao feita.");
+    return;
+  }
+  timerEscolhidoMs = novo;
+  enfileirar(chat, relatorio());
+}
+
 // ====== COMANDOS TELEGRAM ======
 // A tarefa de rede valida o ID do remetente antes de enfileirar.
 void tratarComando(const ComandoRede &comando) {
@@ -625,6 +674,9 @@ void tratarComando(const ComandoRede &comando) {
       bool ok = iniciarRadio();
       enfileirar(comando.chat, ok ? "RA-02 reinicializado. Use /diagnostico." :
                  "RA-02 nao respondeu. Use /diagnostico.");
+    } else if (privado) {
+      enfileirar(comando.chat,
+                "Reinicio do radio negado: bomba ligada ou atualizacao em andamento.");
     }
   } else if (c == "/rearmar") {
     if (!motorLigado && nivelRecente() && nivelCaixa != NIVEL_CHEIO &&
@@ -636,12 +688,12 @@ void tratarComando(const ComandoRede &comando) {
     } else {
       enfileirar(comando.chat, "Rearme negado. Consulte /diagnostico.");
     }
+  } else if (c == "-5 min" || c == "/tempo -5" || c == "/tempo -5min") {
+    ajustarTimer5Min(false, comando.chat);
+  } else if (c == "+5 min" || c == "/tempo +5" || c == "/tempo +5min") {
+    ajustarTimer5Min(true, comando.chat);
   } else if (c == "/tempo 15min" || c == "/tempo 35min") {
-    if (motorLigado) enfileirar(comando.chat, "Timer nao pode mudar com a bomba ligada.");
-    else {
-      timerEscolhidoMs = (c == "/tempo 15min") ? 15UL*60000UL : TIMER_MAXIMO_PERMITIDO_MS;
-      enfileirar(comando.chat, relatorio());
-    }
+    enfileirar(comando.chat, "Botoes antigos removidos. Use -5 min ou +5 min no teclado atualizado.");
   } else if (c == "/auto") {
     modoManual = false;
     // A religacao autonoma nao e permitida apos boot sem comando explicito.
@@ -649,8 +701,10 @@ void tratarComando(const ComandoRede &comando) {
         !bloqueioOTA && !tripAssincrono && wifiRecenteParaPartida() &&
         loraRecenteParaAuto() && nivelRecente() &&
         nivelCaixa != NIVEL_CHEIO && nivelCaixa != NIVEL_INDEFINIDO) {
+      totalVaziosConsecutivos = 0;  // exigir NOVOS pacotes apos /auto
+      ultimoVazioAutoMs = 0;
       autoLoRaArmado = true;
-      enfileirar(comando.chat, "AUTO LoRa ARMADO. Dois pacotes VAZIO podem ligar a bomba.");
+      enfileirar(comando.chat, "AUTO LoRa ARMADO. Aguarde dois NOVOS pacotes VAZIO separados por 8s.");
     } else {
       autoLoRaArmado = false;
       enfileirar(comando.chat, "Modo automatico selecionado, mas partida LoRa NAO armada. "
@@ -687,8 +741,6 @@ void tratarComando(const ComandoRede &comando) {
   } else if (c == "/cancelar_ota") {
     confirmacaoOTA = false;
     enfileirar(comando.chat, "Atualizacao cancelada.");
-  } else if (c == "/reiniciar") {
-    enfileirar(comando.chat, "Reinicio remoto indisponivel.");
   }
 }
 
@@ -716,7 +768,12 @@ bool enviarTelegramHTTPS(const MsgRede &m, int *codigoHTTP = nullptr) {
   const String url = String("https://api.telegram.org/bot") + TG_TOKEN + "/sendMessage";
   if (!http.begin(tls, url)) return false;
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  int resp = http.POST("chat_id=" + String(m.chat) + "&parse_mode=HTML&text=" + encodeURL(String(m.texto)));
+  const char* teclado = (strcmp(m.chat, TG_PRIVADO) == 0) ?
+      TECLADO_PRIVADO : REMOVER_TECLADO_GRUPO;
+  const String corpo = "chat_id=" + String(m.chat) +
+      "&parse_mode=HTML&text=" + encodeURL(String(m.texto)) +
+      "&reply_markup=" + encodeURL(String(teclado));
+  int resp = http.POST(corpo);
   if (codigoHTTP) *codigoHTTP = resp;
   http.end();
   return resp == 200;
@@ -842,7 +899,8 @@ bool parseTelegram(const String &json, long &id, String &chat,
   }
   if (!lerTextoJson(json, pt + 1, texto)) return false;
   texto.trim();
-  return texto.startsWith("/");
+  // Os dois botoes do teclado enviam texto simples, nao comando /.
+  return texto.startsWith("/") || texto == "-5 min" || texto == "+5 min";
 }
 
 String consultarUpdates(long offset) {
@@ -1260,11 +1318,19 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.18-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.19-R1 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
   telegramId = prefs.getLong("lastTG", 0);
+  prefsTimerPronta = prefsTimer.begin("tempoBomba", false);
+  if (prefsTimerPronta) {
+    const uint32_t minutos = prefsTimer.getUInt("limiteMin", 35);
+    if (minutos >= 5 && minutos <= 35 && (minutos % 5) == 0)
+      timerEscolhidoMs = minutos * 60000UL;
+  } else {
+    Serial.println("[NVS] Timer nao persistente; ajustes serao recusados.");
+  }
   filaSaida = xQueueCreate(8, sizeof(MsgRede));
   filaComandos = xQueueCreate(8, sizeof(ComandoRede));
 
