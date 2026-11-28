@@ -1,9 +1,10 @@
 /*
-  BOMBA V51.21-R1 - RA-02 (OPERACIONAL / TECLADO / TIMER AJUSTAVEL) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.23-R1 - RA-02 (OPERACIONAL / TECLADO / TIMER AJUSTAVEL) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
-  No grupo: mensagens operacionais com pacotes/RSSI, sem SPI/diagnostico.
+  No grupo: sete botoes /ligar, /desligar, /status, /manual,
+  /automatico, -5, +5; somente dono altera modo, timer ou liga.
   No privado: /diagnostico inclui informacoes de radio, falhas e OTA.
 
   Compatibilidade caixa V26.76: 433 MHz, SF12, BW125k, CR4/5,
@@ -112,10 +113,11 @@ static const uint8_t MAX_TENTATIVAS_TELEGRAM = 5;
 static const uint32_t INTERVALO_REENVIO_TELEGRAM_MS = 3000UL;
 static const uint32_t INTERVALO_REENVIO_429_MS = 30000UL;
 
-// O teclado antigo do Telegram persiste no aplicativo ate o bot substitui-lo.
-// Enviar este teclado apenas no privado; remover teclados antigos no grupo.
-// Todos os botoes abaixo possuem tratamento em tratarComando().
-// /confirmar_ota NAO aparece no teclado persistente: digitar ao confirmar.
+// O Telegram guarda o ultimo teclado recebido por chat.
+// Privado: teclado completo; grupo: exatamente 7 botoes operacionais.
+// /ligar, /manual, /automatico, -5 e +5 somente pelo dono autorizado.
+// /status e /desligar podem ser enviados por membros do grupo autorizado.
+// /confirmar_ota permanece fora do teclado, exigindo digitacao no privado.
 static const char* TECLADO_PRIVADO = R"KBD({"keyboard":[
  ["/ligar","/desligar"],
  ["/status","/diagnostico"],
@@ -125,9 +127,14 @@ static const char* TECLADO_PRIVADO = R"KBD({"keyboard":[
  ["/atualizar"],
  ["/cancelar_ota"]
  ],"resize_keyboard":true,"is_persistent":true})KBD";
-static const char* REMOVER_TECLADO_GRUPO = R"KBD({"remove_keyboard":true})KBD";
-// Somente a PRIMEIRA notificacao ao grupo pede para remover teclado antigo.
-static bool tecladoGrupoRemovido = false; // Exclusivo da tarefa de rede.
+// Teclado visivel a TODOS os participantes do grupo; autorizacao e validada
+// no servidor do ESP32 pelo ID do remetente, nao pela visibilidade do botao.
+static const char* TECLADO_GRUPO = R"KBD({"keyboard":[
+ ["/ligar","/desligar"],
+ ["/status","/manual"],
+ ["/automatico"],
+ ["-5","+5"]
+ ],"resize_keyboard":true,"is_persistent":true})KBD";
 
 struct MsgRede { char chat[24]; char texto[1024]; };
 struct ComandoRede { char chat[24]; char texto[80]; uint32_t recebidoMs; };
@@ -452,7 +459,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.21-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.23-R1", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -461,7 +468,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.21-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.23-R1 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -669,11 +676,17 @@ void tratarComando(const ComandoRede &comando) {
   }
   // Recusar comando LIGAR se ficou na fila durante bloqueio do programa.
   c.toLowerCase(); // Aceita /STATUS, /Status e /status@NomeDoBot.
+  // Alias legivel para o botao AUTOMATICO no grupo.
+  if (c == "/automatico") c = "/auto";
   const bool comandoAntigo = (uint32_t)(millis()-comando.recebidoMs) > 15000UL;
   const bool privado = strcmp(comando.chat, TG_PRIVADO) == 0;
   if (!privado && c != "/status" && c != "/desligar" &&
       !c.startsWith("/nivel ") && !c.startsWith("/caixa ") &&
-      c != "/ligar") {
+      c != "/ligar" && c != "/manual" && c != "/auto" &&
+      c != "-5" && c != "+5" &&
+      c != "-5 min" && c != "+5 min" &&
+      c != "/tempo -5" && c != "/tempo +5" &&
+      c != "/tempo -5min" && c != "/tempo +5min") {
     enfileirar(comando.chat, "Comando disponivel somente no privado.");
     return;
   }
@@ -729,13 +742,17 @@ void tratarComando(const ComandoRede &comando) {
     } else {
       enfileirar(comando.chat, "Rearme negado. Consulte /diagnostico.");
     }
-  } else if (c == "-5 min" || c == "/tempo -5" || c == "/tempo -5min") {
+  } else if (c == "-5" || c == "-5 min" || c == "/tempo -5" || c == "/tempo -5min") {
     ajustarTimer5Min(false, comando.chat);
-  } else if (c == "+5 min" || c == "/tempo +5" || c == "/tempo +5min") {
+  } else if (c == "+5" || c == "+5 min" || c == "/tempo +5" || c == "/tempo +5min") {
     ajustarTimer5Min(true, comando.chat);
   } else if (c == "/tempo 15min" || c == "/tempo 35min") {
     enfileirar(comando.chat, "Botoes antigos removidos. Use -5 min ou +5 min no teclado atualizado.");
   } else if (c == "/auto") {
+    if (comandoAntigo) {
+      enfileirar(comando.chat, "Comando automatico expirado; envie novamente.");
+      return;
+    }
     modoManual = false;
     // A religacao autonoma nao e permitida apos boot sem comando explicito.
     if (PARTIDA_AUTOMATICA_LORA && !motorLigado && !travaSeguranca &&
@@ -810,19 +827,17 @@ bool enviarTelegramHTTPS(const MsgRede &m, int *codigoHTTP = nullptr) {
   if (!http.begin(tls, url)) return false;
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   const bool ehPrivado = strcmp(m.chat, TG_PRIVADO) == 0;
-  const bool removerTeclado = strcmp(m.chat, TG_GRUPO) == 0 &&
-                              !tecladoGrupoRemovido;
+  const bool ehGrupo = strcmp(m.chat, TG_GRUPO) == 0;
   String corpo = "chat_id=" + String(m.chat) +
       "&parse_mode=HTML&text=" + encodeURL(String(m.texto));
   if (ehPrivado) {
     corpo += "&reply_markup=" + encodeURL(String(TECLADO_PRIVADO));
-  } else if (removerTeclado) {
-    // Apenas UMA VEZ a cada boot: nao interferir em outros teclados do grupo
-    // em todas as notificacoes subsequentes.
-    corpo += "&reply_markup=" + encodeURL(String(REMOVER_TECLADO_GRUPO));
+  } else if (ehGrupo) {
+    // Reaplica o teclado no grupo em relatorios/notificacoes; bots de terceiros
+    // podem substituir o teclado do chat entre duas mensagens.
+    corpo += "&reply_markup=" + encodeURL(String(TECLADO_GRUPO));
   }
   int resp = http.POST(corpo);
-  if (resp == 200 && removerTeclado) tecladoGrupoRemovido = true;
   if (codigoHTTP) *codigoHTTP = resp;
   http.end();
   return resp == 200;
@@ -948,8 +963,10 @@ bool parseTelegram(const String &json, long &id, String &chat,
   }
   if (!lerTextoJson(json, pt + 1, texto)) return false;
   texto.trim();
-  // Os dois botoes do teclado enviam texto simples, nao comando /.
-  return texto.startsWith("/") || texto == "-5 min" || texto == "+5 min";
+  // Botoes de timer no grupo enviam texto puro: -5 e +5.
+  // Telegram precisa entregar texto comum: bot admin ou privacidade desativada.
+  return texto.startsWith("/") || texto == "-5" || texto == "+5" ||
+         texto == "-5 min" || texto == "+5 min";
 }
 
 String consultarUpdates(long offset) {
@@ -1337,6 +1354,11 @@ void tarefaRede(void *arg) {
             if (!eDono && !eComandoLeitura && !eParada) continue;
             const bool comandoCritico = comandoNormalizado == "/ligar" ||
                                         comandoNormalizado == "/desligar" ||
+                                        comandoNormalizado == "/auto" ||
+                                        comandoNormalizado == "/automatico" ||
+                                        comandoNormalizado == "/manual" ||
+                                        comandoNormalizado == "-5" ||
+                                        comandoNormalizado == "+5" ||
                                         comandoNormalizado == "/atualizar" ||
                                         comandoNormalizado == "/confirmar_ota" ||
                                         comandoNormalizado == "/rearmar";
@@ -1367,7 +1389,7 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.21-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.23-R1 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
