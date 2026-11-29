@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.25-R1 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.26-R1 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
@@ -10,12 +10,12 @@
   Compatibilidade caixa V26.76: 433 MHz, SF12, BW125k, CR4/5,
   sync word 0x12, CRC desabilitado, strings VAZIO/MEIO/CHEIO.
 
-  O LoRa monitora e CHEIO desliga. Partida automatica por VAZIO requer
+  O LoRa monitora e CHEIO desliga no AUTO. Partida automatica por VAZIO requer
   autorizar /auto APOS CADA REBOOT (e depois de qualquer parada/trava),
   2 pacotes VAZIO separados por pelo menos 8s e LoRa recente.
   O Python tambem pode enviar /nivel ... e /ligar pelo Telegram.
   A bomba so pode ligar com nivel RECENTE (LoRa ou Python). CHEIO bloqueia
-  salvo sobreposicao manual explicitamente autorizada na configuracao.
+  salvo no MANUAL temporario para uso fora da caixa, com saida de agua segura.
   Durante o bombeamento, falha de nivel por 90s gera AVISO, sem desligar.
   Nova partida continua exigindo nivel recente.
 
@@ -62,9 +62,14 @@
 
 // V51.25-R1: motivo da recusa de /ligar, manual temporario (15 min),
 // retorno desarmado ao AUTO e politica unica de nivel nas duas verificacoes.
-// Sobreposicao de CHEIO em manual vem DESABILITADA por seguranca.
+// Na V51.25-R1, a sobreposicao de CHEIO em manual veio desabilitada.
 // Nunca substituir corte fisico independente por timer ou software.
-// Revisao estatica; nao compilada nem validada em hardware.
+// V51.26-R1: usuario esclareceu uso manual da mangueira desviada da caixa
+// (ex.: lavar carro). /manual + /ligar permite CHEIO durante a janela
+// de 15 min. AUTO continua bloqueando CHEIO; LoRa/Python registram CHEIO real.
+// Exige saida de agua segura, supervisao presencial e protecoes fisicas
+// independentes apropriadas; jamais contornar protecao fisica do quadro.
+// Revisao estatica; firmware completo nao compilado nem validado em hardware.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -217,9 +222,10 @@ String lerUltimoErroOTA() {
 static volatile bool modoManual = false;
 static volatile uint32_t inicioModoManualMs = 0;
 static const uint32_t DURACAO_MANUAL_MS = 15UL * 60000UL;
-// Somente com protecao fisica independente de nivel maximo e trabalho a seco
-// validada por profissional. Esta revisao nao presume essas protecoes.
-static const bool SOBREPOR_CHEIO_MANUAL = false;
+// Excecao APENAS para /manual autorizado, com mangueira desviada da caixa
+// e supervisao. Nao desativa boia fisica, termico, protecao contra seco
+// ou demais cortes. O firmware nao confirma fisicamente o destino da agua.
+static const bool SOBREPOR_CHEIO_MANUAL = true;
 
 bool manualDentroPrazo() {
   return modoManual &&
@@ -346,7 +352,7 @@ String motivoRecusaPartida() {
   if (nivelCaixa == NIVEL_CHEIO && !ignorarCheioManual()) {
     if (!modoManual && SOBREPOR_CHEIO_MANUAL)
       return "Por seguranca, nao e possivel ligar a bomba pois a caixa esta cheia. "
-             "Para ligar, mude para o modo manual.";
+             "Para uso fora da caixa, mude para o modo manual (/manual).";
     return "Por seguranca, nao e possivel ligar a bomba pois a caixa esta cheia. "
            "A sobreposicao manual de CHEIO esta desabilitada.";
   }
@@ -579,7 +585,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.25-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.26-R1", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -588,7 +594,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.25-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.26-R1 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -927,8 +933,10 @@ void tratarComando(const ComandoRede &comando) {
     enfileirar(comando.chat, "⚙️ MODO MANUAL ATIVADO\n"
       "Duracao: 15 minutos. Ao terminar, a bomba desliga e o modo retorna "
       "ao AUTOMATICO (DESARMADO).\n" +
-      String(SOBREPOR_CHEIO_MANUAL ? "Sobreposicao de CHEIO autorizada na configuracao." :
-                                    "Protecao de caixa cheia mantida."));
+      String(SOBREPOR_CHEIO_MANUAL ?
+        "Permite ligar com caixa cheia para uso fora da caixa. "
+        "Confirme a mangueira desviada, supervisione e envie /ligar." :
+        "Protecao de caixa cheia mantida."));
     enfileirar(comando.chat, relatorio());
   } else if (c == "/atualizar") {
     autoLoRaArmado = false;
@@ -1547,7 +1555,7 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.25-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.26-R1 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
