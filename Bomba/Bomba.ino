@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.24-R1 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.25-R1 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
@@ -14,7 +14,8 @@
   autorizar /auto APOS CADA REBOOT (e depois de qualquer parada/trava),
   2 pacotes VAZIO separados por pelo menos 8s e LoRa recente.
   O Python tambem pode enviar /nivel ... e /ligar pelo Telegram.
-  A bomba so pode ligar com nivel RECENTE (LoRa ou Python) e nao CHEIO.
+  A bomba so pode ligar com nivel RECENTE (LoRa ou Python). CHEIO bloqueia
+  salvo sobreposicao manual explicitamente autorizada na configuracao.
   Durante o bombeamento, falha de nivel por 90s gera AVISO, sem desligar.
   Nova partida continua exigindo nivel recente.
 
@@ -58,6 +59,12 @@
 // ao receber CHEIO, timer de 5 a 35 min, watchdog, Wi-Fi, comando manual,
 // LoRa, OTA assinada e credenciais via NVS.
 // O timer NAO substitui boia maxima e protecao contra funcionamento a seco.
+
+// V51.25-R1: motivo da recusa de /ligar, manual temporario (15 min),
+// retorno desarmado ao AUTO e politica unica de nivel nas duas verificacoes.
+// Sobreposicao de CHEIO em manual vem DESABILITADA por seguranca.
+// Nunca substituir corte fisico independente por timer ou software.
+// Revisao estatica; nao compilada nem validada em hardware.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -162,7 +169,7 @@ static volatile bool sequenciaDesligamento = false;
 static volatile bool travaSeguranca = false;
 static volatile bool bloqueioOTA = false;
 static volatile bool tripAssincrono = false;
-static volatile uint8_t motivoTrip = 0; // 1 timer; 2 loop; 3 OTA; 4 WiFi
+static volatile uint8_t motivoTrip = 0; // 1 timer; 2 loop; 3 OTA; 4 WiFi; 5 manual
 static volatile uint32_t inicioMotorMs = 0;
 static volatile uint32_t ultimoLoopMs = 0;
 static volatile uint32_t ultimoWifiOkMs = 0;
@@ -206,7 +213,27 @@ String lerUltimoErroOTA() {
   return String(copia);
 }
 
-static bool modoManual = false; // AUTO requer /auto autorizado para armar LoRa
+// Escritos pelo loop, lidos tambem pela tarefa de seguranca sob motorMux.
+static volatile bool modoManual = false;
+static volatile uint32_t inicioModoManualMs = 0;
+static const uint32_t DURACAO_MANUAL_MS = 15UL * 60000UL;
+// Somente com protecao fisica independente de nivel maximo e trabalho a seco
+// validada por profissional. Esta revisao nao presume essas protecoes.
+static const bool SOBREPOR_CHEIO_MANUAL = false;
+
+bool manualDentroPrazo() {
+  return modoManual &&
+    (uint32_t)(millis() - inicioModoManualMs) < DURACAO_MANUAL_MS;
+}
+bool ignorarCheioManual() {
+  return SOBREPOR_CHEIO_MANUAL && manualDentroPrazo();
+}
+uint32_t manualRestanteSeg() {
+  if (!modoManual) return 0;
+  uint32_t decorrido = (uint32_t)(millis() - inicioModoManualMs);
+  return decorrido >= DURACAO_MANUAL_MS ? 0 :
+      (DURACAO_MANUAL_MS - decorrido + 999UL) / 1000UL;
+}
 static bool otaArduinoPronto = false;
 static bool confirmacaoOTA = false;
 static uint32_t confirmacaoOTAInicio = 0;
@@ -249,6 +276,12 @@ bool nivelRecente() {
 }
 
 
+
+bool nivelPermitePartida() {
+  if (modoManual && !manualDentroPrazo()) return false;
+  if (!nivelRecente() || nivelCaixa == NIVEL_INDEFINIDO) return false;
+  return nivelCaixa != NIVEL_CHEIO || ignorarCheioManual();
+}
 
 // ====== ENFILEIRAMENTO ======
 bool enfileirar(const char* chat, const String &texto) {
@@ -294,12 +327,31 @@ bool loraRecenteParaAuto() {
 bool permiteLigar() {
   return PERMITIR_ACIONAMENTO_FISICO &&
          !motorLigado && !sequenciaDesligamento && !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
-         wifiRecenteParaPartida() && nivelRecente() &&
-         nivelCaixa != NIVEL_INDEFINIDO && nivelCaixa != NIVEL_CHEIO;
+         !otaEmCurso && wifiRecenteParaPartida() && nivelPermitePartida();
 }
 
 String relatorio();
 String diagnostico();
+
+String motivoRecusaPartida() {
+  if (motorLigado) return "A bomba ja esta ligada.";
+  if (!PERMITIR_ACIONAMENTO_FISICO) return "Acionamento fisico desabilitado.";
+  if (bloqueioOTA || otaEmCurso) return "Atualizacao OTA bloqueando a partida.";
+  if (travaSeguranca || tripAssincrono) return "Protecao travada. Consulte /diagnostico.";
+  if (sequenciaDesligamento) return "Desligamento em andamento.";
+  if (modoManual && !manualDentroPrazo()) return "Tempo do modo manual encerrado.";
+  if (!wifiRecenteParaPartida()) return "Wi-Fi indisponivel ou instavel.";
+  if (!nivelRecente()) return "Nivel da caixa sem atualizacao recente.";
+  if (nivelCaixa == NIVEL_INDEFINIDO) return "Nivel da caixa desconhecido.";
+  if (nivelCaixa == NIVEL_CHEIO && !ignorarCheioManual()) {
+    if (!modoManual && SOBREPOR_CHEIO_MANUAL)
+      return "Por seguranca, nao e possivel ligar a bomba pois a caixa esta cheia. "
+             "Para ligar, mude para o modo manual.";
+    return "Por seguranca, nao e possivel ligar a bomba pois a caixa esta cheia. "
+           "A sobreposicao manual de CHEIO esta desabilitada.";
+  }
+  return "";
+}
 
 // PARADA NORMAL: libera GPIO26, aguarda 50 ms para contato do contator
 // abrir, e so depois desativa o auxiliar GPIO27. O intervalo NAO fica
@@ -344,8 +396,7 @@ void ligarBomba() {
               !sequenciaDesligamento && !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
               ultimoWifiOkMs != 0 &&
               (uint32_t)(millis() - ultimoWifiOkMs) <= 5000UL &&
-              nivelRecente() && nivelCaixa != NIVEL_INDEFINIDO &&
-              nivelCaixa != NIVEL_CHEIO;
+              !otaEmCurso && nivelPermitePartida();
   if (pode) {
     inicioMotorMs = millis();
     motorLigado = true;
@@ -369,22 +420,26 @@ void tarefaSeguranca(void *arg) {
                             (uint32_t)(agora - ultimoWifiOkMs) >= LIMITE_SEM_WIFI_MS;
       // IMPORTANTE: perda de nivel/LoRa nao e motivo de parada durante um
       // ciclo ja iniciado. A validade do nivel continua obrigatoria na
-      // partida e o sinal CHEIO recebido continua desligando imediatamente.
+      // partida e CHEIO desliga salvo sobreposicao manual autorizada.
       // Protecao contra transbordamento e trabalho a seco exigem circuitos
       // fisicos independentes do ESP32 (timer sozinho nao e suficiente).
-      if (tempo || loopParado || bloqueioOTA || semWifi) {
+      const bool manualExpirado = modoManual && !manualDentroPrazo();
+      if (tempo || loopParado || bloqueioOTA || semWifi || manualExpirado) {
         portENTER_CRITICAL(&motorMux);
+        // Revalidar a expiracao sob o lock, sem rede nem alocacao.
+        const bool fimManual = modoManual && !manualDentroPrazo();
+        const bool falha = tempo || loopParado || bloqueioOTA || semWifi;
         // Nao criar disparo falso se o loop ja executou parada normal.
-        if (motorLigado) {
+        if (motorLigado && (falha || fimManual)) {
           sequenciaDesligamento = true;
           digitalWrite(PIN_LIGAR, HIGH); // parada de emergencia: imediata
           digitalWrite(PIN_FREIO, LOW);
           motorLigado = false;
           inicioMotorMs = 0;
-          travaSeguranca = true;
+          if (falha) travaSeguranca = true;
           autoLoRaArmado = false;
           motivoTrip = tempo ? 1 : (loopParado ? 2 :
-                        (bloqueioOTA ? 3 : 4));
+                        (bloqueioOTA ? 3 : (semWifi ? 4 : 5)));
           tripAssincrono = true;
           sequenciaDesligamento = false;
         }
@@ -395,7 +450,29 @@ void tarefaSeguranca(void *arg) {
   }
 }
 
+// O loop termina o modo mesmo quando nao houve partida. A tarefa de
+// seguranca tambem corta as saidas se o prazo expirar com motor comandado.
+void encerrarModoManual(const String &motivo, bool avisar) {
+  const bool estava = motorLigado;
+  desligarBomba(motivo, false);
+  portENTER_CRITICAL(&motorMux);
+  modoManual = false;
+  inicioModoManualMs = 0;
+  autoLoRaArmado = false;
+  portEXIT_CRITICAL(&motorMux);
+  totalVaziosConsecutivos = 0;
+  ultimoVazioAutoMs = 0;
+  if (estava || avisar) notificar(relatorio());
+  if (avisar) enfileirar(TG_PRIVADO,
+    "Tempo do modo manual encerrado. Bomba desligada. "
+    "Modo AUTOMATICO (DESARMADO). Use /auto para armar novamente.");
+}
+
 void supervisionar() {
+  if (modoManual && !manualDentroPrazo()) {
+    // Se a tarefa ja cortou as saidas, o tratamento do trip envia o relatorio.
+    encerrarModoManual("FIM DO MODO MANUAL", !tripAssincrono);
+  }
   // Falta de pacotes LoRa ou nivel do Python nao interrompe um bombeamento
   // ja iniciado. Avisar apenas UMA vez enquanto o sinal estiver antigo.
   // Nao emitir do watchdog/tarefa de seguranca para preservar tempo real.
@@ -416,11 +493,18 @@ void supervisionar() {
     ultimaRazao = motivo == 1 ? "TIMER MAXIMO" :
                   (motivo == 2 ? "LOOP SEM RESPOSTA" :
                   (motivo == 3 ? "OTA" :
-                  (motivo == 4 ? "WIFI DESCONECTADO 90S" : "FALHA DE SEGURANCA")));
+                  (motivo == 4 ? "WIFI DESCONECTADO 90S" :
+                  (motivo == 5 ? "FIM DO MODO MANUAL" : "FALHA DE SEGURANCA"))));
     Serial.println("[SEGURANCA] Parada: " + ultimaRazao);
     // No Telegram, manter apenas o relatorio simples solicitado.
     notificar(relatorio());
-    enfileirar(TG_PRIVADO, "ALERTA PRIVADO: " + ultimaRazao + ". Consulte /diagnostico.");
+    if (motivo == 5) {
+      if (modoManual) encerrarModoManual("FIM DO MODO MANUAL", false);
+      enfileirar(TG_PRIVADO, "Tempo do modo manual encerrado. Bomba desligada. "
+                            "Modo AUTOMATICO (DESARMADO). Use /auto para armar novamente.");
+    } else {
+      enfileirar(TG_PRIVADO, "ALERTA PRIVADO: " + ultimaRazao + ". Consulte /diagnostico.");
+    }
   }
   // Defesa adicional se a tarefa de seguranca demorar a executar.
   if (motorLigado && (uint32_t)(millis() - inicioMotorMs) >= timerEscolhidoMs) {
@@ -440,14 +524,18 @@ String relatorioFormatado(const String &titulo, bool incluirBoot) {
   s += "------------------------------------------\n";
   if (incluirBoot) s += "🔍 <b>BOOT:</b> " + motivoBoot + "\n";
   s += ligada ? "🔋 <b>BOMBA:</b> LIGADA ✅\n" : "🔋 <b>BOMBA:</b> DESLIGADA 🛑\n";
-  if (modoManual) s += "⚙️ <b>MODO:</b> MANUAL\n";
+  if (modoManual) s += "⚙️ <b>MODO:</b> MANUAL (" +
+      String((manualRestanteSeg() + 59UL) / 60UL) + " min restantes)\n";
   else if (autoLoRaArmado && PARTIDA_AUTOMATICA_LORA)
     s += "⚙️ <b>MODO:</b> AUTOMATICO (ARMADO) 🤖\n";
   else s += "⚙️ <b>MODO:</b> AUTOMATICO (DESARMADO) 🤖\n";
   s += "⏱️ <b>TIMER PADRAO:</b> " + String(timerEscolhidoMs / 60000UL) + " min\n";
   s += "------------------------------------------\n";
   if (ligada) {
-    s += "💧 <b>CAIXA:</b> Bombeamento em andamento 💧\n";
+    if (nivelCaixa == NIVEL_CHEIO)
+      s += "💧 <b>CAIXA:</b> CHEIA (comando de bombeamento ativo) ⚠️\n";
+    else
+      s += "💧 <b>CAIXA:</b> Bombeamento em andamento 💧\n";
     if (!nivelRecente())
       s += "⚠️ <b>NIVEL:</b> SEM ATUALIZACAO (sem corte por LoRa)\n";
   } else if (nivelCaixa == NIVEL_CHEIO) {
@@ -491,7 +579,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.24-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.25-R1", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -500,7 +588,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.24-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.25-R1 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -532,7 +620,7 @@ String diagnostico() {
 }
 
 // /nivel CHEIO ou /caixa CHEIO vindo do Python nunca liga o motor.
-// CHEIO desliga se estiver ligado; MEIO/VAZIO apenas atualizam o relatorio.
+// CHEIO desliga salvo sobreposicao manual autorizada; MEIO/VAZIO atualizam o relatorio.
 void atualizarNivel(const String &valor) {
   String v = valor;
   v.trim(); v.toUpperCase();
@@ -541,9 +629,8 @@ void atualizarNivel(const String &valor) {
     nivelCaixa = NIVEL_CHEIO;
     ultimaConfirmacaoNivelMs = millis();
     ultimoNivelAtualizadoMs = millis();
-    if (motorLigado) {
-      // CHEIO impede /ligar ate novo nivel VAZIO/MEIO confirmado.
-      // Nao cria trava permanente: um novo ciclo normal e permitido.
+    if (motorLigado && !ignorarCheioManual()) {
+      // CHEIO desliga em AUTO e em MANUAL sem sobreposicao autorizada.
       desligarBomba("NIVEL CHEIO CONFIRMADO");
     }
   } else if (v == "MEIO" || v == "METADE") {
@@ -634,7 +721,7 @@ void lerRadio() {
     nivelCaixa = NIVEL_CHEIO;
     totalVaziosConsecutivos = 0;
     ultimoVazioAutoMs = 0;
-    if (motorLigado) desligarBomba("LORA CHEIO");
+    if (motorLigado && !ignorarCheioManual()) desligarBomba("LORA CHEIO");
   } else if (meio) {
     nivelCaixa = NIVEL_MEIO;
     totalVaziosConsecutivos = 0;
@@ -739,9 +826,17 @@ void tratarComando(const ComandoRede &comando) {
       enfileirar(comando.chat, "Comando expirado; envie novamente.");
       return;
     }
-    const bool estava = motorLigado;
+    String motivo = motivoRecusaPartida();
+    if (!motivo.isEmpty()) {
+      enfileirar(comando.chat, "⚠️ " + motivo);
+      return;
+    }
     ligarBomba();
-    if (!motorLigado || estava) enfileirar(comando.chat, relatorio());
+    if (!motorLigado) {
+      motivo = motivoRecusaPartida();
+      if (motivo.isEmpty()) motivo = "Partida nao confirmada. Consulte /diagnostico.";
+      enfileirar(comando.chat, "⚠️ " + motivo);
+    }
   } else if (c.startsWith("/nivel ") || c.startsWith("/caixa ")) {
     const int sep = c.indexOf(' ');
     String v = c.substring(sep+1);
@@ -786,7 +881,12 @@ void tratarComando(const ComandoRede &comando) {
       enfileirar(comando.chat, "Comando automatico expirado; envie novamente.");
       return;
     }
-    modoManual = false;
+    if (modoManual) {
+      encerrarModoManual("SAIDA DO MODO MANUAL", false);
+      enfileirar(comando.chat, "Modo AUTOMATICO (DESARMADO). Bomba desligada. "
+                              "Envie /auto novamente para armar o LoRa.");
+      return;
+    }
     // A religacao autonoma nao e permitida apos boot sem comando explicito.
     if (PARTIDA_AUTOMATICA_LORA && !motorLigado && !travaSeguranca &&
         !bloqueioOTA && !tripAssincrono && wifiRecenteParaPartida() &&
@@ -802,8 +902,33 @@ void tratarComando(const ComandoRede &comando) {
                 "Exige LoRa recente, WiFi e protecoes livres. /diagnostico");
     }
   } else if (c == "/manual") {
+    if (comandoAntigo) {
+      enfileirar(comando.chat, "Comando manual expirado; envie novamente.");
+      return;
+    }
+    if (modoManual && !manualDentroPrazo()) {
+      encerrarModoManual("FIM DO MODO MANUAL", true);
+      enfileirar(comando.chat, "Prazo encerrado. Envie /manual novamente se necessario.");
+      return;
+    }
+    if (modoManual) {
+      enfileirar(comando.chat, relatorio()); // Nao renovar prazo.
+      return;
+    }
+    if (motorLigado || bloqueioOTA || otaEmCurso || otaGithubSolicitada) {
+      enfileirar(comando.chat, "Modo manual exige bomba parada e OTA inativa.");
+      return;
+    }
+    portENTER_CRITICAL(&motorMux);
+    inicioModoManualMs = millis();
     modoManual = true;
     autoLoRaArmado = false;
+    portEXIT_CRITICAL(&motorMux);
+    enfileirar(comando.chat, "⚙️ MODO MANUAL ATIVADO\n"
+      "Duracao: 15 minutos. Ao terminar, a bomba desliga e o modo retorna "
+      "ao AUTOMATICO (DESARMADO).\n" +
+      String(SOBREPOR_CHEIO_MANUAL ? "Sobreposicao de CHEIO autorizada na configuracao." :
+                                    "Protecao de caixa cheia mantida."));
     enfileirar(comando.chat, relatorio());
   } else if (c == "/atualizar") {
     autoLoRaArmado = false;
@@ -1422,7 +1547,7 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.24-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.25-R1 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
