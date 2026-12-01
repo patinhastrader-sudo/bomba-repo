@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.26-R1 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R2 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   Versao operacional: MOTOR PODE LIGAR apos comando autorizado; exige boias fisicas independentes.
@@ -71,7 +71,11 @@
 // independentes apropriadas; jamais contornar protecao fisica do quadro.
 // Revisao estatica; firmware completo nao compilado nem validado em hardware.
 
+// V51.27-R2 CANDIDATA: R005 + diagnostico observacional R013 + auditoria R015.
+// RX_SINGLE, pinagem, RF e recuperacao do radio preservados.
+// Nao instalar antes de auditoria, compilacao e bancada com potencia isolada.
 #include <Arduino.h>
+#include <time.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -159,7 +163,7 @@ static const char* TECLADO_GRUPO = R"KBD({"keyboard":[
  ],"resize_keyboard":true,"is_persistent":true})KBD";
 
 struct MsgRede { char chat[24]; char texto[1024]; };
-struct ComandoRede { char chat[24]; char texto[80]; uint32_t recebidoMs; };
+struct ComandoRede { char chat[24]; char texto[80]; uint32_t recebidoMs; uint32_t dataTelegram; };
 static QueueHandle_t filaSaida = nullptr;
 static QueueHandle_t filaComandos = nullptr;
 static Preferences prefs;
@@ -172,6 +176,7 @@ static volatile bool motorLigado = false;
 // Intertravamento durante sequencia normal de parada (50 ms fora do lock).
 static volatile bool sequenciaDesligamento = false;
 static volatile bool travaSeguranca = false;
+static bool falhaFatalSetup = false; // nao rearmavel por Telegram
 static volatile bool bloqueioOTA = false;
 static volatile bool tripAssincrono = false;
 static volatile uint8_t motivoTrip = 0; // 1 timer; 2 loop; 3 OTA; 4 WiFi; 5 manual
@@ -182,6 +187,7 @@ static volatile uint32_t ultimoNivelAtualizadoMs = 0;
 static volatile uint32_t timerEscolhidoMs = TIMER_MAXIMO_PERMITIDO_MS;
 static volatile bool otaGithubSolicitada = false;
 static volatile bool otaEmCurso = false;
+static bool otaArduinoEmCurso = false; // callbacks ArduinoOTA, somente loop
 
 // Exclusivamente o loop principal acessa o SPI e a biblioteca LoRa.
 static bool radioPronto = false;
@@ -198,6 +204,23 @@ static uint32_t ultimoVazioAutoMs = 0;
 static volatile bool autoLoRaArmado = false; // Sempre falso apos reinicio.
 static int ultimoRSSI = 0;
 static float ultimoSNR = 0.0f;
+// Exclusivos do loop (incluindo setup). IRQ amostrada, NAO contagem integral.
+struct AmostraRadio {
+  uint32_t consultas, positivos, zeros, amostras, versaoRuim, modoRuim, configRuim;
+  uint32_t irqTimeout, irqRxDone, irqCrc, irqHeader, amostrasRSSI;
+  uint32_t instanteMs, instanteRSSIMs;
+  uint8_t versao, modo, frf[3], modem[3], sync, irq;
+  int16_t rssiUlt, rssiMin, rssiMax;
+};
+static AmostraRadio diagRadio[2] = {}; // 0 parado, 1 ligado (comando)
+static uint32_t ultimaAmostraRadioMs = 0;
+static bool amostraRadioFeita = false;
+static uint32_t tentativaAutoMs[3] = {}; // mesma cota original; uptime ms
+static uint32_t tentativaManualRadioMs = 0;
+static bool tentativaManualRadioFeita = false;
+static bool baselineRadioValida = false;
+static uint8_t baselineRadio[7] = {}; // FRF, modem, sync
+
 // Escrito na tarefa de rede (Core 0), lido no loop (Core 1).
 // Copias atomicas curtas sob portMUX, sem String/heap dentro do trecho critico.
 static char ultimoErroOTA[160] = "NENHUM";
@@ -317,6 +340,9 @@ void desligarSaidas() {
   digitalWrite(PIN_FREIO, LOW);
   motorLigado = false;
   inicioMotorMs = 0;
+  modoManual = false;
+  inicioModoManualMs = 0;
+  autoLoRaArmado = false;
   sequenciaDesligamento = false;
   portEXIT_CRITICAL(&motorMux);
 }
@@ -362,27 +388,58 @@ String motivoRecusaPartida() {
 // PARADA NORMAL: libera GPIO26, aguarda 50 ms para contato do contator
 // abrir, e so depois desativa o auxiliar GPIO27. O intervalo NAO fica
 // dentro da secao critica. Nao usar esta rotina para parada de emergencia.
-void desligarBomba(const String &motivo, bool notificarGrupo = true) {
-  bool estavaLigada = false;
-  autoLoRaArmado = false;
-  portENTER_CRITICAL(&motorMux);
-  estavaLigada = motorLigado;
-  sequenciaDesligamento = true; // impedir nova partida ate terminar a parada
-  digitalWrite(PIN_LIGAR, HIGH);  // primeiro: retirar comando do motor
+// Chamar somente com motorMux adquirido. Trip tem um unico produtor logico.
+void avaliarCorteSobLock(uint32_t agora, bool expirarManualParado) {
+  if (tripAssincrono || sequenciaDesligamento) return;
+  const bool fimManual = modoManual &&
+    (uint32_t)(agora - inicioModoManualMs) >= DURACAO_MANUAL_MS;
+  uint8_t motivo = 0;
+  if (motorLigado) {
+    if ((uint32_t)(agora - inicioMotorMs) >= timerEscolhidoMs) motivo = 1;
+    else if ((uint32_t)(agora - ultimoLoopMs) > LIMITE_LOOP_PARADO_MS) motivo = 2;
+    else if (bloqueioOTA || otaEmCurso) motivo = 3;
+    else if (!ultimoWifiOkMs || (uint32_t)(agora - ultimoWifiOkMs) >= LIMITE_SEM_WIFI_MS) motivo = 4;
+    else if (fimManual) motivo = 5;
+  } else if (expirarManualParado && fimManual) motivo = 5;
+  if (!motivo) return;
+  digitalWrite(PIN_LIGAR, HIGH);
+  digitalWrite(PIN_FREIO, LOW);
   motorLigado = false;
   inicioMotorMs = 0;
-  portEXIT_CRITICAL(&motorMux);
+  if (motivo != 5) travaSeguranca = true;
+  modoManual = false;
+  inicioModoManualMs = 0;
+  autoLoRaArmado = false;
+  motivoTrip = motivo;
+  tripAssincrono = true;
+}
 
-  if (estavaLigada) delay(50); // APENAS parada normal e com motor antes ligado
-
+// Retorna true somente quando esta chamada ganhou a parada normal.
+bool desligarBomba(const String &motivo, bool notificarGrupo = true) {
   portENTER_CRITICAL(&motorMux);
-  digitalWrite(PIN_FREIO, LOW); // depois: baixar o rele auxiliar
+  avaliarCorteSobLock(millis(), false);
+  autoLoRaArmado = false;
+  const bool estavaLigada = motorLigado && !tripAssincrono;
+  if (estavaLigada) {
+    sequenciaDesligamento = true;
+    digitalWrite(PIN_LIGAR, HIGH);
+    motorLigado = false;
+    inicioMotorMs = 0;
+  } else if (!tripAssincrono) {
+    // Mesmo parado, reafirmar saidas seguras sem alterar a ultima razao.
+    digitalWrite(PIN_LIGAR, HIGH); digitalWrite(PIN_FREIO, LOW);
+  }
+  portEXIT_CRITICAL(&motorMux);
+  if (!estavaLigada) return false; // nao sobrescrever a razao de um trip
+  delay(50);
+  portENTER_CRITICAL(&motorMux);
+  digitalWrite(PIN_FREIO, LOW);
   sequenciaDesligamento = false;
   portEXIT_CRITICAL(&motorMux);
-
   ultimaRazao = motivo;
-  if (estavaLigada && notificarGrupo) notificar(relatorio());
+  if (notificarGrupo) notificar(relatorio());
   Serial.println("[MOTOR] DESLIGADA: " + motivo);
+  return true;
 }
 
 // Somente um comando externo NOVO e autorizado pode iniciar ciclo.
@@ -411,56 +468,53 @@ void ligarBomba() {
   portEXIT_CRITICAL(&motorMux);
   if (!pode) { digitalWrite(PIN_FREIO, LOW); return; }
   ultimaRazao = "EM FUNCIONAMENTO";
-  notificar(relatorio());
+  if (motorLigado && !tripAssincrono) notificar(relatorio());
   Serial.println("[MOTOR] LIGADA por comando remoto");
 }
 
 // Nao faz rede, flash, SPI, logs ou alocacoes. SO PODE DESLIGAR.
 void tarefaSeguranca(void *arg) {
   for (;;) {
-    const uint32_t agora = millis();
-    if (motorLigado) {
-      const bool tempo = (uint32_t)(agora - inicioMotorMs) >= timerEscolhidoMs;
-      const bool loopParado = (uint32_t)(agora - ultimoLoopMs) > LIMITE_LOOP_PARADO_MS;
-      const bool semWifi = ultimoWifiOkMs == 0 ||
-                            (uint32_t)(agora - ultimoWifiOkMs) >= LIMITE_SEM_WIFI_MS;
-      // IMPORTANTE: perda de nivel/LoRa nao e motivo de parada durante um
-      // ciclo ja iniciado. A validade do nivel continua obrigatoria na
-      // partida e CHEIO desliga salvo sobreposicao manual autorizada.
-      // Protecao contra transbordamento e trabalho a seco exigem circuitos
-      // fisicos independentes do ESP32 (timer sozinho nao e suficiente).
-      const bool manualExpirado = modoManual && !manualDentroPrazo();
-      if (tempo || loopParado || bloqueioOTA || semWifi || manualExpirado) {
-        portENTER_CRITICAL(&motorMux);
-        // Revalidar a expiracao sob o lock, sem rede nem alocacao.
-        const bool fimManual = modoManual && !manualDentroPrazo();
-        const bool falha = tempo || loopParado || bloqueioOTA || semWifi;
-        // Nao criar disparo falso se o loop ja executou parada normal.
-        if (motorLigado && (falha || fimManual)) {
-          sequenciaDesligamento = true;
-          digitalWrite(PIN_LIGAR, HIGH); // parada de emergencia: imediata
-          digitalWrite(PIN_FREIO, LOW);
-          motorLigado = false;
-          inicioMotorMs = 0;
-          if (falha) travaSeguranca = true;
-          autoLoRaArmado = false;
-          motivoTrip = tempo ? 1 : (loopParado ? 2 :
-                        (bloqueioOTA ? 3 : (semWifi ? 4 : 5)));
-          tripAssincrono = true;
-          sequenciaDesligamento = false;
-        }
-        portEXIT_CRITICAL(&motorMux);
-      }
-    }
+    portENTER_CRITICAL(&motorMux);
+    avaliarCorteSobLock(millis(), false);
+    portEXIT_CRITICAL(&motorMux);
     vTaskDelay(pdMS_TO_TICKS(100));
   }
 }
 
-// O loop termina o modo mesmo quando nao houve partida. A tarefa de
-// seguranca tambem corta as saidas se o prazo expirar com motor comandado.
+// Somente loop: consumir o evento atomicamente, formatar/enfileirar fora do lock.
+bool processarCortes() {
+  uint8_t motivo = 0;
+  portENTER_CRITICAL(&motorMux);
+  avaliarCorteSobLock(millis(), true);
+  if (tripAssincrono) {
+    motivo = motivoTrip;
+    tripAssincrono = false;
+    motivoTrip = 0;
+  }
+  portEXIT_CRITICAL(&motorMux);
+  if (!motivo) return false;
+  totalVaziosConsecutivos = 0;
+  ultimoVazioAutoMs = 0;
+  ultimaRazao = motivo == 1 ? "TIMER MAXIMO" :
+                (motivo == 2 ? "LOOP SEM RESPOSTA" :
+                (motivo == 3 ? "OTA" :
+                (motivo == 4 ? "WIFI DESCONECTADO 90S" :
+                (motivo == 5 ? "FIM DO MODO MANUAL" : "FALHA DE SEGURANCA"))));
+  Serial.println("[SEGURANCA] Parada: " + ultimaRazao);
+  notificar(relatorio());
+  if (motivo == 5) enfileirar(TG_PRIVADO,
+    "Tempo do modo manual encerrado. Bomba desligada. "
+    "Modo AUTOMATICO (DESARMADO). Use /auto para armar novamente.");
+  else enfileirar(TG_PRIVADO, "ALERTA PRIVADO: " + ultimaRazao + ". Consulte /diagnostico.");
+  return true;
+}
+
+// Saida explicita via /auto: parada normal, sem competir com trip pendente.
 void encerrarModoManual(const String &motivo, bool avisar) {
-  const bool estava = motorLigado;
-  desligarBomba(motivo, false);
+  // A expiracao normal e decidida exclusivamente por avaliarCorteSobLock.
+  if (avisar) { processarCortes(); return; }
+  const bool parou = desligarBomba(motivo, false);
   portENTER_CRITICAL(&motorMux);
   modoManual = false;
   inicioModoManualMs = 0;
@@ -468,20 +522,13 @@ void encerrarModoManual(const String &motivo, bool avisar) {
   portEXIT_CRITICAL(&motorMux);
   totalVaziosConsecutivos = 0;
   ultimoVazioAutoMs = 0;
-  if (estava || avisar) notificar(relatorio());
-  if (avisar) enfileirar(TG_PRIVADO,
-    "Tempo do modo manual encerrado. Bomba desligada. "
-    "Modo AUTOMATICO (DESARMADO). Use /auto para armar novamente.");
+  if (parou) notificar(relatorio());
+  processarCortes();
 }
 
 void supervisionar() {
-  if (modoManual && !manualDentroPrazo()) {
-    // Se a tarefa ja cortou as saidas, o tratamento do trip envia o relatorio.
-    encerrarModoManual("FIM DO MODO MANUAL", !tripAssincrono);
-  }
-  // Falta de pacotes LoRa ou nivel do Python nao interrompe um bombeamento
-  // ja iniciado. Avisar apenas UMA vez enquanto o sinal estiver antigo.
-  // Nao emitir do watchdog/tarefa de seguranca para preservar tempo real.
+  processarCortes();
+  // Politica de perda de nivel durante bombeamento mantida (R013).
   if (motorLigado && !nivelRecente()) {
     if (!avisoNivelAntigoEnviado) {
       avisoNivelAntigoEnviado = true;
@@ -490,33 +537,7 @@ void supervisionar() {
         "ate o timer ou outro corte. Confirme as boias fisicas. /diagnostico");
       Serial.println("[NIVEL] Sinal antigo durante bombeamento; motor segue pelo timer/protecoes.");
     }
-  } else {
-    avisoNivelAntigoEnviado = false;
-  }
-  if (tripAssincrono) {
-    uint8_t motivo = motivoTrip;
-    tripAssincrono = false;
-    ultimaRazao = motivo == 1 ? "TIMER MAXIMO" :
-                  (motivo == 2 ? "LOOP SEM RESPOSTA" :
-                  (motivo == 3 ? "OTA" :
-                  (motivo == 4 ? "WIFI DESCONECTADO 90S" :
-                  (motivo == 5 ? "FIM DO MODO MANUAL" : "FALHA DE SEGURANCA"))));
-    Serial.println("[SEGURANCA] Parada: " + ultimaRazao);
-    // No Telegram, manter apenas o relatorio simples solicitado.
-    notificar(relatorio());
-    if (motivo == 5) {
-      if (modoManual) encerrarModoManual("FIM DO MODO MANUAL", false);
-      enfileirar(TG_PRIVADO, "Tempo do modo manual encerrado. Bomba desligada. "
-                            "Modo AUTOMATICO (DESARMADO). Use /auto para armar novamente.");
-    } else {
-      enfileirar(TG_PRIVADO, "ALERTA PRIVADO: " + ultimaRazao + ". Consulte /diagnostico.");
-    }
-  }
-  // Defesa adicional se a tarefa de seguranca demorar a executar.
-  if (motorLigado && (uint32_t)(millis() - inicioMotorMs) >= timerEscolhidoMs) {
-    travaSeguranca = true;
-    desligarBomba("TIMER MAXIMO");
-  }
+  } else avisoNivelAntigoEnviado = false;
 }
 
 // ====== RELATORIO OPERACIONAL / INICIALIZACAO ======
@@ -535,6 +556,7 @@ String relatorioFormatado(const String &titulo, bool incluirBoot) {
   else if (autoLoRaArmado && PARTIDA_AUTOMATICA_LORA)
     s += "⚙️ <b>MODO:</b> AUTOMATICO (ARMADO) 🤖\n";
   else s += "⚙️ <b>MODO:</b> AUTOMATICO (DESARMADO) 🤖\n";
+  if (travaSeguranca) s += "🔒 <b>PROTECAO:</b> TRAVADA (consulte /rearmar no privado)\n";
   s += "⏱️ <b>TIMER PADRAO:</b> " + String(timerEscolhidoMs / 60000UL) + " min\n";
   s += "------------------------------------------\n";
   if (ligada) {
@@ -585,7 +607,7 @@ String relatorio() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.26-R1", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R2", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -594,7 +616,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.26-R1 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R2 - DIAGNOSTICO PRIVADO\n";
   s += "Motor: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "LoRa: " + String(radioPronto ? "INICIADO" : "FALHA/RECUPERANDO") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -623,6 +645,63 @@ String diagnostico() {
        " | Espaco OTA livre aprox.: " + String(ESP.getFreeSketchSpace()) + " bytes\n";
   s += "Uptime s: " + String(millis()/1000UL);
   return s;
+}
+
+// Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
+String diagnosticoRadio() {
+  String s = "SX1278 V51.27-R2 - TELEMETRIA (RAM/boot)\n";
+  char linha[320];
+  for (unsigned i=0; i<2; ++i) {
+    const AmostraRadio &a = diagRadio[i];
+    snprintf(linha, sizeof(linha),
+      "%s: poll/pos/zero=%lu/%lu/%lu; amostras=%lu\n",
+      i ? "LIGADA" : "PARADA", (unsigned long)a.consultas,
+      (unsigned long)a.positivos, (unsigned long)a.zeros, (unsigned long)a.amostras);
+    s += linha;
+    if (!a.amostras) { s += "Sem amostra SPI\n"; continue; }
+    snprintf(linha, sizeof(linha),
+      "Idade amostra=%lus V=%02X OP=%02X FRF=%02X%02X%02X M=%02X/%02X/%02X SW=%02X IRQ=%02X\n"
+      "Anomalias V/OP/CFG=%lu/%lu/%lu; IRQ obs T/D/C/H=%lu/%lu/%lu/%lu\n",
+      (unsigned long)((millis()-a.instanteMs)/1000UL), a.versao, a.modo,
+      a.frf[0], a.frf[1], a.frf[2], a.modem[0], a.modem[1], a.modem[2], a.sync, a.irq,
+      (unsigned long)a.versaoRuim, (unsigned long)a.modoRuim, (unsigned long)a.configRuim,
+      (unsigned long)a.irqTimeout, (unsigned long)a.irqRxDone,
+      (unsigned long)a.irqCrc, (unsigned long)a.irqHeader);
+    s += linha;
+    if (a.amostrasRSSI) {
+      snprintf(linha, sizeof(linha), "RSSI RX ult/min/max=%d/%d/%d dBm (n=%lu; idade=%lus)\n",
+        a.rssiUlt, a.rssiMin, a.rssiMax, (unsigned long)a.amostrasRSSI,
+        (unsigned long)((millis()-a.instanteRSSIMs)/1000UL));
+      s += linha;
+    } else s += "RSSI RX: sem amostra\n";
+  }
+  snprintf(linha, sizeof(linha), "Inicio uptime ms=%lu; auto ms=%lu/%lu/%lu\n",
+    (unsigned long)ultimoInicioRadioMs, (unsigned long)tentativaAutoMs[0],
+    (unsigned long)tentativaAutoMs[1], (unsigned long)tentativaAutoMs[2]);
+  s += linha;
+  s += "Manual radio ms=" + (tentativaManualRadioFeita ? String(tentativaManualRadioMs) : String("NUNCA"));
+  s += "\nIRQ: observacoes, nao total de eventos. RSSI: amostras em RX.";
+  s += "\nUTC plausivel: " + String(time(nullptr)>=1704067200LL ? "SIM" : "NAO") +
+    " | Setup fatal: " + String(falhaFatalSetup ? "SIM" : "NAO") +
+    " | Baseline RF: " + String(baselineRadioValida ? "SIM" : "NAO");
+  return s;
+}
+
+void enfileirarDiagnostico(const char* chat, const String &texto) {
+  const size_t limite=sizeof(MsgRede::texto)-1;
+  if (texto.length()<=limite) { enfileirar(chat,texto); return; }
+  // Mensagens diagnosticas sao texto simples com linhas curtas; dividir em LF.
+  unsigned inicio=0;
+  while (inicio<texto.length()) {
+    unsigned fim=inicio;
+    while (fim<texto.length() && fim-inicio<limite) ++fim;
+    if (fim<texto.length()) {
+      while (fim>inicio && texto[fim-1]!='\n') --fim;
+      if (fim==inicio) { Serial.println("[DIAG] Linha excede buffer"); return; }
+    }
+    if (!enfileirar(chat,texto.substring(inicio,fim))) return;
+    inicio=fim;
+  }
 }
 
 // /nivel CHEIO ou /caixa CHEIO vindo do Python nunca liga o motor.
@@ -683,10 +762,75 @@ bool iniciarRadio() {
   return true;
 }
 
+// Leitura estritamente passiva: bit 7 do endereco zero. Mesmo SPI/NSS/clock
+// da biblioteca. Somente loop, nunca ISR/tarefa de rede/seguranca.
+uint8_t lerRegistradorDiag(uint8_t endereco) {
+  SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_NSS, LOW);
+  SPI.transfer(endereco & 0x7F);
+  const uint8_t valor = SPI.transfer(0x00);
+  digitalWrite(PIN_NSS, HIGH);
+  SPI.endTransaction();
+  return valor;
+}
+
+void amostrarRadio(uint8_t idx, uint32_t agora) {
+  if (idx >= 2) return;
+  AmostraRadio &a = diagRadio[idx];
+  a.instanteMs = agora;
+  a.amostras++;
+  a.versao = lerRegistradorDiag(0x42);
+  a.modo = lerRegistradorDiag(0x01);
+  a.frf[0] = lerRegistradorDiag(0x06);
+  a.frf[1] = lerRegistradorDiag(0x07);
+  a.frf[2] = lerRegistradorDiag(0x08);
+  a.modem[0] = lerRegistradorDiag(0x1D);
+  a.modem[1] = lerRegistradorDiag(0x1E);
+  a.modem[2] = lerRegistradorDiag(0x26);
+  a.sync = lerRegistradorDiag(0x39);
+  const bool versaoOk = a.versao == 0x12;
+  const uint8_t modo = a.modo & 0x07;
+  const bool modoOk = (a.modo & 0x80) && (modo == 6 || modo == 1);
+  if (!versaoOk) a.versaoRuim++;
+  if (!modoOk) a.modoRuim++;
+  const uint8_t cfg[7] = {a.frf[0],a.frf[1],a.frf[2],a.modem[0],a.modem[1],a.modem[2],a.sync};
+  const bool nominal = a.frf[0]==0x6C && a.frf[1]==0x40 && a.frf[2]==0x00 &&
+    a.modem[0]==0x72 && (a.modem[1]&0xF4)==0xC0 &&
+    (a.modem[2]&0x0C)==0x0C && a.sync==0x12;
+  if (!baselineRadioValida && versaoOk && modoOk && nominal && !motorLigado) {
+    memcpy(baselineRadio,cfg,sizeof(cfg)); baselineRadioValida=true;
+  }
+  if (!nominal || (baselineRadioValida && memcmp(baselineRadio,cfg,sizeof(cfg)))) a.configRuim++;
+  // RSSI LF nominal (-164), somente se amostra de modo indicar RX_SINGLE.
+  if (versaoOk && modoOk && modo==6) {
+    a.rssiUlt = (int16_t)lerRegistradorDiag(0x1B)-164;
+    a.instanteRSSIMs = agora;
+    if (!a.amostrasRSSI || a.rssiUlt<a.rssiMin) a.rssiMin=a.rssiUlt;
+    if (!a.amostrasRSSI || a.rssiUlt>a.rssiMax) a.rssiMax=a.rssiUlt;
+    a.amostrasRSSI++;
+  }
+  // Ler IRQ por ultimo, imediatamente antes de parsePacket. Nunca escrever.
+  a.irq = lerRegistradorDiag(0x12);
+  if (a.irq & 0x80) a.irqTimeout++;
+  if (a.irq & 0x40) a.irqRxDone++;
+  if (a.irq & 0x20) a.irqCrc++;
+  if (a.irq & 0x10) a.irqHeader++;
+}
+
 void lerRadio() {
   if (!radioPronto || bloqueioOTA || otaEmCurso) return;
+  const uint8_t idx = motorLigado ? 1 : 0;
+  AmostraRadio &a = diagRadio[idx];
+  const uint32_t agora=millis();
+  if (!amostraRadioFeita || (uint32_t)(agora-ultimaAmostraRadioMs)>=2000UL) {
+    amostraRadioFeita=true;
+    ultimaAmostraRadioMs=agora;
+    amostrarRadio(idx,agora);
+  }
+  a.consultas++;
   const int tamanho = LoRa.parsePacket();
-  if (tamanho <= 0) return;
+  if (tamanho <= 0) { a.zeros++; return; }
+  a.positivos++;
   if (tamanho > 15) {
     while (LoRa.available()) LoRa.read();
     pacotesLoRaInvalidos++;
@@ -758,6 +902,7 @@ void supervisionarRadio() {
   if ((uint32_t)(agora - referencia) < REINICIAR_RADIO_SEM_PACOTES_MS ||
       (uint32_t)(agora - ultimoInicioRadioMs) < INTERVALO_RECUPERACAO_RADIO_MS ||
       recuperacoesRadio >= MAX_RECUPERACOES_RADIO) return;
+  tentativaAutoMs[recuperacoesRadio] = agora;
   recuperacoesRadio++;
   Serial.println("[LORA] Recuperacao limitada, bomba desligada");
   iniciarRadio();
@@ -766,7 +911,8 @@ void supervisionarRadio() {
 // Muda o timer em PASSOS DE 5 MINUTOS, apenas com a bomba parada.
 // O teto historico de 35 min e mantido como limite de seguranca.
 // Salva apenas quando ha mudanca, em NVS separada do lastTG.
-void ajustarTimer5Min(bool aumentar, const char* chat) {
+void ajustarTimer5Min(bool aumentar, const char* chat, bool comandoAntigo) {
+  if (comandoAntigo) { enfileirar(chat, "Comando de timer expirado ou relogio sem sincronismo; envie novamente."); return; }
   if (motorLigado || bloqueioOTA || otaEmCurso || otaGithubSolicitada) {
     enfileirar(chat, "Timer so pode mudar com a bomba parada e sem OTA em andamento.");
     return;
@@ -790,6 +936,43 @@ void ajustarTimer5Min(bool aumentar, const char* chat) {
   enfileirar(chat, relatorio());
 }
 
+// Relogio plausivel nao e autenticacao criptografica; preserva politica de
+// comandos recentes sem confiar apenas na idade da fila local.
+bool comandoExpirado(uint32_t agora, uint32_t recebido, int64_t utc, uint32_t data) {
+  if ((uint32_t)(agora-recebido)>15000UL || utc<1704067200LL || data<1704067200UL) return true;
+  const int64_t idade=utc-(int64_t)data;
+  return idade>15 || idade< -5;
+}
+
+// Rearme nao liga, nao rearma AUTO, nao renova MANUAL; falha fatal nunca libera.
+bool rearmarSeguro(bool comandoAntigo) {
+  if (comandoAntigo || !wifiRecenteParaPartida()) return false;
+  bool aceito=false;
+  portENTER_CRITICAL(&motorMux);
+  if (!motorLigado && !sequenciaDesligamento && nivelRecente() &&
+      nivelCaixa != NIVEL_INDEFINIDO && !confirmacaoOTA && !otaGithubSolicitada &&
+      !otaEmCurso && !otaArduinoEmCurso && !tripAssincrono && !falhaFatalSetup &&
+      PERMITIR_ACIONAMENTO_FISICO) {
+    travaSeguranca=false;
+    bloqueioOTA=false; // OTA terminada/falha recuperavel; nunca ativa
+    modoManual=false; inicioModoManualMs=0; autoLoRaArmado=false;
+    aceito=true;
+  }
+  portEXIT_CRITICAL(&motorMux);
+  if (aceito) { totalVaziosConsecutivos=0; ultimoVazioAutoMs=0; }
+  return aceito;
+}
+
+// CHEIO atrasado nao renova nivel. Apenas preservar CHEIO ja confirmado e
+// recente no manual valido; nunca preservar um nivel contraditorio.
+void tratarCheioAtrasado() {
+  autoLoRaArmado=false; totalVaziosConsecutivos=0; ultimoVazioAutoMs=0;
+  if (!(ignorarCheioManual() && nivelCaixa == NIVEL_CHEIO && nivelRecente()))
+    ultimoNivelAtualizadoMs=0;
+  if (motorLigado && !ignorarCheioManual())
+    desligarBomba("CHEIO VIA TELEGRAM SEM DATA RECENTE");
+}
+
 // ====== COMANDOS TELEGRAM ======
 // A tarefa de rede valida o ID do remetente antes de enfileirar.
 void tratarComando(const ComandoRede &comando) {
@@ -804,7 +987,11 @@ void tratarComando(const ComandoRede &comando) {
   c.toLowerCase(); // Aceita /STATUS, /Status e /status@NomeDoBot.
   // Alias legivel para o botao AUTOMATICO no grupo.
   if (c == "/automatico") c = "/auto";
-  const bool comandoAntigo = (uint32_t)(millis()-comando.recebidoMs) > 15000UL;
+  const bool tripConsumido = processarCortes();
+  // Data original do Telegram + idade local. NTP valido: falha fechada nos
+  // comandos que aumentam risco; /desligar e diagnosticos nunca bloqueados.
+  const int64_t agoraUTC = (int64_t)time(nullptr);
+  const bool comandoAntigo = comandoExpirado(millis(), comando.recebidoMs, agoraUTC, comando.dataTelegram);
   const bool privado = strcmp(comando.chat, TG_PRIVADO) == 0;
   if (!privado && c != "/status" && c != "/desligar" &&
       !c.startsWith("/nivel ") && !c.startsWith("/caixa ") &&
@@ -820,16 +1007,20 @@ void tratarComando(const ComandoRede &comando) {
     if (!privado) statusGrupoProcessados++;
     enfileirar(comando.chat, relatorio());
   } else if (c == "/diagnostico") {
-    if (privado) enfileirar(comando.chat, diagnostico());
+    if (privado) {
+      enfileirarDiagnostico(comando.chat, diagnostico());
+      enfileirarDiagnostico(comando.chat, diagnosticoRadio());
+    }
   } else if (c == "/desligar") {
     autoLoRaArmado = false;
-    const bool estava = motorLigado;
-    desligarBomba("COMANDO TELEGRAM", false);
+    const bool estava = desligarBomba("COMANDO TELEGRAM", false);
+    const bool tripPendente = tripAssincrono;
+    processarCortes();
     if (estava) notificar(relatorio());
-    if (privado || !estava) enfileirar(comando.chat, relatorio());
+    if (privado || (!estava && !tripPendente && !tripConsumido)) enfileirar(comando.chat, relatorio());
   } else if (c == "/ligar") {
     if (comandoAntigo) {
-      enfileirar(comando.chat, "Comando expirado; envie novamente.");
+      enfileirar(comando.chat, "Comando expirado ou relogio UTC indisponivel; envie novamente. /diagnostico");
       return;
     }
     String motivo = motivoRecusaPartida();
@@ -852,13 +1043,22 @@ void tratarComando(const ComandoRede &comando) {
       if (privado) enfileirar(comando.chat, "Uso: /nivel CHEIO, /nivel MEIO ou /nivel VAZIO");
       return;
     }
-    // Para nao sobrescrever nivel com comando antigo pendente.
-    if (comandoAntigo) return;
+    // Sem data confiavel, nao renovar nivel nem permitir partida com dado antigo.
+    // CHEIO atrasado ainda pode cortar/desarmar em modo normal (fail-safe),
+    // sem ser registrado como nivel recente. Manual autorizado mantem excecao.
+    if (comandoAntigo) {
+      if (v == "CHEIO" || v == "CHEIA") {
+        tratarCheioAtrasado();
+      }
+      if (privado) enfileirar(comando.chat, "Nivel sem data recente/relogio UTC. Nao registrado como atual.");
+      return;
+    }
     atualizarNivel(v);
     // Evitar poluir o grupo: somente confirma no privado.
     if (privado) enfileirar(comando.chat, relatorio());
   } else if (c == "/lora") {
     if (privado && !motorLigado && !bloqueioOTA && !otaEmCurso) {
+      tentativaManualRadioMs=millis(); tentativaManualRadioFeita=true;
       bool ok = iniciarRadio();
       enfileirar(comando.chat, ok ? "RA-02 reinicializado. Use /diagnostico." :
                  "RA-02 nao respondeu. Use /diagnostico.");
@@ -867,24 +1067,19 @@ void tratarComando(const ComandoRede &comando) {
                 "Reinicio do radio negado: bomba ligada ou atualizacao em andamento.");
     }
   } else if (c == "/rearmar") {
-    if (!motorLigado && nivelRecente() && nivelCaixa != NIVEL_CHEIO &&
-        nivelCaixa != NIVEL_INDEFINIDO && !otaGithubSolicitada &&
-        !otaEmCurso && !tripAssincrono && PERMITIR_ACIONAMENTO_FISICO) {
-      travaSeguranca = false;
-      bloqueioOTA = false; // Apos eventual falha OTA: libera SOMENTE com rearme seguro.
-      enfileirar(comando.chat, "Rearme aceito. Bomba continua desligada; envie /ligar.");
-    } else {
-      enfileirar(comando.chat, "Rearme negado. Consulte /diagnostico.");
-    }
+    if (rearmarSeguro(comandoAntigo))
+      enfileirar(comando.chat, "Rearme aceito. Bomba desligada, AUTO DESARMADO. Se CHEIO, somente /manual autorizado permite partida.");
+    else enfileirar(comando.chat, "Rearme negado. Verifique causa, relogio e /diagnostico.");
+
   } else if (c == "-5" || c == "-5 min" || c == "/tempo -5" || c == "/tempo -5min") {
-    ajustarTimer5Min(false, comando.chat);
+    ajustarTimer5Min(false, comando.chat, comandoAntigo);
   } else if (c == "+5" || c == "+5 min" || c == "/tempo +5" || c == "/tempo +5min") {
-    ajustarTimer5Min(true, comando.chat);
+    ajustarTimer5Min(true, comando.chat, comandoAntigo);
   } else if (c == "/tempo 15min" || c == "/tempo 35min") {
     enfileirar(comando.chat, "Botoes antigos removidos. Use -5 min ou +5 min no teclado atualizado.");
   } else if (c == "/auto") {
     if (comandoAntigo) {
-      enfileirar(comando.chat, "Comando automatico expirado; envie novamente.");
+      enfileirar(comando.chat, "Comando automatico expirado ou relogio UTC indisponivel; envie novamente. /diagnostico");
       return;
     }
     if (modoManual) {
@@ -909,7 +1104,7 @@ void tratarComando(const ComandoRede &comando) {
     }
   } else if (c == "/manual") {
     if (comandoAntigo) {
-      enfileirar(comando.chat, "Comando manual expirado; envie novamente.");
+      enfileirar(comando.chat, "Comando manual expirado ou relogio UTC indisponivel; envie novamente. /diagnostico");
       return;
     }
     if (modoManual && !manualDentroPrazo()) {
@@ -921,8 +1116,8 @@ void tratarComando(const ComandoRede &comando) {
       enfileirar(comando.chat, relatorio()); // Nao renovar prazo.
       return;
     }
-    if (motorLigado || bloqueioOTA || otaEmCurso || otaGithubSolicitada) {
-      enfileirar(comando.chat, "Modo manual exige bomba parada e OTA inativa.");
+    if (motorLigado || travaSeguranca || tripAssincrono || bloqueioOTA || otaEmCurso || otaGithubSolicitada) {
+      enfileirar(comando.chat, "Modo manual exige bomba parada, protecao livre e OTA inativa.");
       return;
     }
     portENTER_CRITICAL(&motorMux);
@@ -1105,7 +1300,8 @@ int campoPrimeiroNivel(const String &json, int abre, int fecha, const char *nome
 // A tarefa de rede valida o remetente antes de aceitar ligacao, niveis e OTA.
 // /status pode ser consultado por qualquer integrante do grupo autorizado.
 bool parseTelegram(const String &json, long &id, String &chat,
-                   String &remetente, String &texto) {
+                   String &remetente, String &texto, uint32_t &dataTelegram) {
+  dataTelegram = 0;
   const int up = json.indexOf("\"update_id\":");
   if (up < 0) return false;
   id = json.substring(up + 12).toInt();
@@ -1117,6 +1313,15 @@ bool parseTelegram(const String &json, long &id, String &chat,
   const int pc = campoPrimeiroNivel(json, abre, fecha, "chat");
   const int pf = campoPrimeiroNivel(json, abre, fecha, "from");
   const int pt = campoPrimeiroNivel(json, abre, fecha, "text");
+  const int pd = campoPrimeiroNivel(json, abre, fecha, "date");
+  if (pd >= 0) {
+    uint64_t v=0; int k=pd;
+    while (k<=fecha && json[k]>='0' && json[k]<='9') {
+      v=v*10+(json[k++]-'0'); if(v>UINT32_MAX) break;
+    }
+    if (k>pd && v<=UINT32_MAX && k<=fecha &&
+        (json[k]==',' || json[k]=='}' || json[k]==' ')) dataTelegram=(uint32_t)v;
+  }
   if (pc < 0 || pt < 0 || json[pc] != '{' || json[pt] != '"') return false;
   int fimChat = -1;
   if (!fecharObjetoJson(json, pc, fimChat) ||
@@ -1305,8 +1510,10 @@ void otaGitHubNaRede() {
     otaGithubSolicitada = false;
     return;
   }
+  portENTER_CRITICAL(&motorMux);
   otaEmCurso = true;
   otaGithubSolicitada = false;
+  portEXIT_CRITICAL(&motorMux);
   static MsgRede aviso; // uma unica tarefa de rede; evita uso de stack na OTA
   memset(&aviso, 0, sizeof(aviso));
   snprintf(aviso.chat, sizeof(aviso.chat), "%s", TG_PRIVADO);
@@ -1405,7 +1612,8 @@ void otaGitHubNaRede() {
     githubHTTP.end();
   } else falha = "Nao abriu HTTPS GitHub";
   githubTLS.stop();
-  otaEmCurso = false;
+  // Em sucesso manter OTA ativa ate o reboot; impede rearme na janela final.
+  if (!sucesso) otaEmCurso = false;
   if (sucesso) {
     definirUltimoErroOTA("SUCESSO ASSINADO");
     snprintf(aviso.texto, sizeof(aviso.texto),
@@ -1445,7 +1653,10 @@ void tarefaRede(void *arg) {
       vTaskDelay(pdMS_TO_TICKS(300));
       continue;
     }
-    if (!tinhaConexao) { tinhaConexao = true; ultimaConsulta = millis(); }
+    if (!tinhaConexao) {
+      tinhaConexao = true; ultimaConsulta = millis();
+      configTime(0, 0, "pool.ntp.org", "time.google.com"); // assincrono, UTC
+    }
     if (!sincronizado) {
       // Nao repetir comandos que chegaram antes do boot, ou durante desconexao.
       String j = consultarUpdates(-1);
@@ -1494,7 +1705,8 @@ void tarefaRede(void *arg) {
       String j = consultarUpdates(telegramId+1);
       if (j.indexOf("\"ok\":true") >= 0) {
         long id = -1; String chat, remetente, c;
-        bool achou = parseTelegram(j, id, chat, remetente, c);
+        uint32_t dataTelegram=0;
+        bool achou = parseTelegram(j, id, chat, remetente, c, dataTelegram);
         if (!achou) {
           int at = j.indexOf("\"update_id\":");
           if (at >= 0) id = j.substring(at + 12).toInt();
@@ -1518,7 +1730,11 @@ void tarefaRede(void *arg) {
             const bool eParada = comandoNormalizado == "/desligar";
             const bool eDono = remetente == TG_PRIVADO;
             if (!eDono && !eComandoLeitura && !eParada) continue;
-            const bool comandoCritico = comandoNormalizado == "/ligar" ||
+            comandoNormalizado.trim();
+            const bool timerAlias = comandoNormalizado == "-5 min" || comandoNormalizado == "+5 min" ||
+              comandoNormalizado == "/tempo -5" || comandoNormalizado == "/tempo +5" ||
+              comandoNormalizado == "/tempo -5min" || comandoNormalizado == "/tempo +5min";
+            const bool comandoCritico = timerAlias || comandoNormalizado == "/ligar" ||
                                         comandoNormalizado == "/desligar" ||
                                         comandoNormalizado == "/auto" ||
                                         comandoNormalizado == "/automatico" ||
@@ -1537,6 +1753,7 @@ void tarefaRede(void *arg) {
             chat.toCharArray(cmd.chat, sizeof(cmd.chat));
             c.toCharArray(cmd.texto, sizeof(cmd.texto));
             cmd.recebidoMs = millis();
+            cmd.dataTelegram = dataTelegram;
             if (filaComandos) xQueueSend(filaComandos, &cmd, 0);
           }
         }
@@ -1555,7 +1772,7 @@ void setup() {
   delay(50);
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.26-R1 RA-02. Inicio com MOTOR DESLIGADO.");
+  Serial.println("[BOOT] V51.27-R2 RA-02. Inicio com MOTOR DESLIGADO.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
@@ -1568,12 +1785,14 @@ void setup() {
   } else {
     Serial.println("[NVS] Timer nao persistente; ajustes serao recusados.");
   }
-  filaSaida = xQueueCreate(8, sizeof(MsgRede));
+  filaSaida = xQueueCreate(12, sizeof(MsgRede)); // +4192 bytes de payload; fila ainda finita
   filaComandos = xQueueCreate(8, sizeof(ComandoRede));
+  if (!filaSaida || !filaComandos) { falhaFatalSetup=true; travaSeguranca=true; desligarSaidas(); }
 
   // Carregar NVS antes de qualquer Wi-Fi / Telegram.
   const bool credenciaisValidas = carregarCredenciaisNVS();
   if (!credenciaisValidas) {
+    falhaFatalSetup = true;
     travaSeguranca = true;
     desligarSaidas();
     Serial.println("[FATAL] Credenciais NVS ausentes. Motor BLOQUEADO.");
@@ -1586,6 +1805,7 @@ void setup() {
 
   if (xTaskCreatePinnedToCore(tarefaSeguranca, "SegurancaBomba", 3072,
                               nullptr, 3, nullptr, 1) != pdPASS) {
+    falhaFatalSetup = true;
     travaSeguranca = true;
     desligarSaidas();
     Serial.println("[FATAL] Sem tarefa de seguranca; acionamento bloqueado");
@@ -1593,6 +1813,7 @@ void setup() {
   if (credenciaisValidas) {
     if (xTaskCreatePinnedToCore(tarefaRede, "TelegramHTTPS", 20480,
                                 nullptr, 1, nullptr, 0) != pdPASS) {
+      falhaFatalSetup = true;
       travaSeguranca = true;
       desligarSaidas();
       Serial.println("[FATAL] Sem tarefa de rede; acionamento bloqueado");
@@ -1635,17 +1856,20 @@ void loop() {
       autoLoRaArmado = false;
       bloqueioOTA = true;
       travaSeguranca = true;
+      otaArduinoEmCurso = true;
       desligarSaidas();
-      ultimaRazao = "ARDUINO OTA";
+      if (!tripAssincrono) ultimaRazao = "ARDUINO OTA";
     });
     ArduinoOTA.onError([](ota_error_t error) {
       // Continuar TRAVADA mesmo apos erro de OTA.
+      otaArduinoEmCurso = false;
       Serial.printf("ArduinoOTA erro %u\n", (unsigned)error);
     });
     ArduinoOTA.begin();
     otaArduinoPronto = true;
   }
-  if (otaArduinoPronto) ArduinoOTA.handle();
+  // Evitar dois escritores da flash. O handle local roda no loop.
+  if (otaArduinoPronto && !otaGithubSolicitada && !otaEmCurso) ArduinoOTA.handle();
 
   ComandoRede cmd;
   uint8_t n = 0;
