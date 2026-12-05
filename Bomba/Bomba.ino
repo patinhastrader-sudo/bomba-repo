@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.27-R4-P3 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-P4 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   BANCADA SIMULADA: GPIOs da bomba permanecem OFF. PROIBIDO instalar no equipamento operacional.
@@ -134,7 +134,7 @@ static const bool PARTIDA_AUTOMATICA_LORA = true;
 // R034/R035/R036: build EXCLUSIVAMENTE de bancada, sem energizar reles.
 static constexpr bool PERMITIR_ACIONAMENTO_FISICO = false;
 static constexpr bool SIMULACAO_BANCADA = true;
-static_assert(!PERMITIR_ACIONAMENTO_FISICO, "R4-P3: proibido acionamento fisico");
+static_assert(!PERMITIR_ACIONAMENTO_FISICO, "R4-P4: proibido acionamento fisico");
 // 10 min = pratica historica relatada; limites de janela abaixo SAO SINTETICOS
 // para exercitar a logica, NAO especificacao do motor nem autorizacao de campo.
 static constexpr uint64_t REPOUSO_MS = 600000ULL;
@@ -1064,7 +1064,7 @@ void supervisionarComplemento() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P3", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P4", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1073,7 +1073,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-P3 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R4-P4 - DIAGNOSTICO PRIVADO\n";
   s += "Motor SIMULADO: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
@@ -1110,7 +1110,7 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-P3 - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-P4 - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
@@ -1386,10 +1386,11 @@ bool podeRecuperarRadio(uint32_t agora, bool manual) {
       (!recTotalFeita || (uint32_t)(agora-ultimaRecRadioMs)>=intervalo);
   }
   // Readback nominal exige oportunidade de RX; inclusive depois de falha.
-  if (ultimoPacoteLoRaMs && (uint32_t)(agora-ultimoPacoteLoRaMs)<REINICIAR_RADIO_SEM_PACOTES_MS) return false;
+  const uint64_t monoRx=agoraMonoMs();
+  if (ultimoPacoteLoRaMonoMs && (monoRx<ultimoPacoteLoRaMonoMs ||
+      monoRx-ultimoPacoteLoRaMonoMs<REINICIAR_RADIO_SEM_PACOTES_MS)) return false;
   if (radioAguardaRx || estadoRadio==RAD_AGUARDA_PACOTE || !manual) {
     if ((uint32_t)(agora-ultimoInicioRadioMs)<intervaloSilencioRadio(etapaSilencioRadio)) return false;
-    if (ultimoPacoteLoRaMs && (uint32_t)(agora-ultimoPacoteLoRaMs)<REINICIAR_RADIO_SEM_PACOTES_MS) return false;
   }
   return !recTotalFeita || (uint32_t)(agora-ultimaRecRadioMs)>=120000UL;
 }
@@ -1661,6 +1662,12 @@ void tratarComando(const ComandoRede &comando) {
   } else if (c == "/ligar") {
     if (comandoAntigo) {
       enfileirar(comando.chat, "Comando expirado ou relogio UTC indisponivel; envie novamente. /diagnostico");
+      return;
+    }
+    // Mesmo criterio de prazoPartidaValido; motivo explicito sem relaxar margem.
+    const int64_t idadePartida=agoraUTC-(int64_t)comando.dataTelegram;
+    if (idadePartida<0 || idadePartida>=14) {
+      enfileirar(comando.chat,"Partida recusada: data Telegram fora da margem segura UTC (0 a 13 s). Envie novo comando; /diagnostico.");
       return;
     }
     if (anticiclagemComando(comando.recebidoMs,comando.dataTelegram,agoraUTC)) { enfileirar(comando.chat,motivoAnticiclagem()); return; }
@@ -2513,7 +2520,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-P3 BANCADA SIMULADA. GPIOs OFF.");
+  Serial.println("[BOOT] V51.27-R4-P4 BANCADA SIMULADA. GPIOs OFF.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
@@ -2587,7 +2594,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P3",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P4",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
