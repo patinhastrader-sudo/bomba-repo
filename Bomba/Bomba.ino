@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.27-R4-P5 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-P6 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
   CANDIDATA OPERACIONAL: controlador real; perfil de campo bloqueado ate validacao. NAO instalar.
@@ -709,7 +709,8 @@ bool desligarBomba(const String &motivo, bool notificarGrupo = true) {
   }
   portEXIT_CRITICAL(&motorMux);
   if (!estavaLigada) return false; // nao sobrescrever a razao de um trip
-  delay(50);
+  // Margem para quantizacao de tick; guarda monotona de 50 ms permanece.
+  delay(55);
   portENTER_CRITICAL(&motorMux);
   if (sequenciaDesligamento && agoraMonoMs()>=auxiliarDesligaAte) finalizarAuxiliarSobLock();
   portEXIT_CRITICAL(&motorMux);
@@ -798,7 +799,8 @@ void ligarBomba(bool validarPrazo, uint32_t recebidoMs, uint32_t dataTelegram, u
   digitalWrite(PIN_FREIO,HIGH);
   const uint64_t auxiliarAtivoDesde=agoraMonoMs();
   portEXIT_CRITICAL(&motorMux);
-  delay(50);
+  // Margem para quantizacao de tick; commit ainda exige >=50 ms.
+  delay(55);
   const bool radio2=radioVerificadoParaPartida();
   const bool wifi2=wifiRecenteParaPartida();
   const bool prazo2=prazoPartidaValido(validarPrazo,recebidoMs,dataTelegram,limiteRemoto);
@@ -988,7 +990,7 @@ String relatorioFormatado(const String &titulo, bool incluirBoot, uint32_t *seqC
     s += "⚙️ <b>MODO:</b> AUTOMATICO (ARMADO) 🤖\n";
   else s += "⚙️ <b>MODO:</b> AUTOMATICO (DESARMADO) 🤖\n";
   if (!PERFIL_OPERACIONAL_VALIDADO) s += "🔒 <b>PROTECAO:</b> PERFIL NAO VALIDADO\n";
-  else if (travada) s += fatal ? "🔒 <b>PROTECAO:</b> FALHA FATAL (/diagnostico)\n" : "🔒 <b>PROTECAO:</b> TRAVADA (consulte /rearmar no privado)\n";
+  if (fatal || travada) s += fatal ? "🔒 <b>PROTECAO:</b> FALHA FATAL (/diagnostico)\n" : "🔒 <b>PROTECAO:</b> TRAVADA (consulte /rearmar no privado)\n";
   s += "⏱️ <b>TIMER PADRAO:</b> " + String(timer / 60000UL) + " min\n";
   s += "------------------------------------------\n";
   }
@@ -1112,7 +1114,7 @@ void supervisionarComplemento() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P5", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P6", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1121,7 +1123,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-P5 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R4-P6 - DIAGNOSTICO PRIVADO\n";
   s += "Motor (comando, sem feedback): " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
@@ -1158,13 +1160,13 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-P5 - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-P6 - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
     snprintf(linha, sizeof(linha),
       "%s: poll/pos/zero=%lu/%lu/%lu; amostras=%lu\n",
-      i ? "SIM LIGADA" : "SIM PARADA", (unsigned long)a.consultas,
+      i ? "CMD LIGADA" : "CMD PARADA", (unsigned long)a.consultas,
       (unsigned long)a.positivos, (unsigned long)a.zeros, (unsigned long)a.amostras);
     s += linha;
     if (!a.amostras) { s += "Sem amostra SPI\n"; continue; }
@@ -1727,6 +1729,7 @@ void tratarComando(const ComandoRede &comando) {
     ligarBomba(true,comando.recebidoMs,comando.dataTelegram,comando.geracaoParada);
     if (!motorLigado) {
       if (comandoExpirado(millis(),comando.recebidoMs,(int64_t)time(nullptr),comando.dataTelegram)) { enfileirar(comando.chat,"Partida abortada: comando expirou durante processamento."); return; }
+      if (radioBloqueiaPartida()) { enfileirar(comando.chat,"Partida nao confirmada: radio sem configuracao/comunicacao validada; respeite a anticiclagem. /diagnostico"); return; }
       motivo = motivoRecusaPartida();
       if (motivo.isEmpty()) motivo = "Partida nao confirmada. Consulte /diagnostico.";
       enfileirar(comando.chat, "⚠️ " + motivo);
@@ -1860,9 +1863,11 @@ void tratarComando(const ComandoRede &comando) {
         !otaGithubSolicitada && !otaArduinoEmCurso &&
         (uint32_t)(millis()-confirmacaoOTAInicio) <= PRAZO_CONFIRMA_OTA_MS) {
       confirmacaoOTA = false;
+      portENTER_CRITICAL(&motorMux);
       autoLoRaArmado = false;
       travaSeguranca = true;
       bloqueioOTA = true;
+      portEXIT_CRITICAL(&motorMux);
       desligarSaidas();
       otaGithubSolicitada = true;
       enfileirar(comando.chat, "Atualizacao autorizada. Bomba bloqueada durante o processo.");
@@ -2568,7 +2573,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-P5 CANDIDATA OPERACIONAL. Boot OFF; perfil de campo bloqueado.");
+  Serial.println("[BOOT] V51.27-R4-P6 CANDIDATA OPERACIONAL. Boot OFF; perfil de campo bloqueado.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
@@ -2642,7 +2647,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P5",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P6",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
@@ -2653,10 +2658,12 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED && !otaArduinoPronto) {
     ArduinoOTA.setHostname("BOMBA-ESP32");
     ArduinoOTA.onStart([]() {
+      portENTER_CRITICAL(&motorMux);
       autoLoRaArmado = false;
       bloqueioOTA = true;
       travaSeguranca = true;
       otaArduinoEmCurso = true;
+      portEXIT_CRITICAL(&motorMux);
       desligarSaidas();
       if (!tripAssincrono) ultimaRazao = "ARDUINO OTA";
     });
