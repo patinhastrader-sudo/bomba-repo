@@ -1,8 +1,8 @@
 /*
-  BOMBA V51.27-R4-P4 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-P5 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base revisada: V51.09 (controle e seguranca) + V51.07 (LoRa).
 
-  BANCADA SIMULADA: GPIOs da bomba permanecem OFF. PROIBIDO instalar no equipamento operacional.
+  CANDIDATA OPERACIONAL: controlador real; perfil de campo bloqueado ate validacao. NAO instalar.
   No grupo: sete botoes /ligar, /desligar, /status, /manual,
   /automatico, -5, +5; somente dono altera modo, timer ou liga.
   No privado: /diagnostico inclui informacoes de radio, falhas e OTA.
@@ -131,10 +131,10 @@ static const uint32_t MAX_IDADE_NIVEL_MS = 90000UL;
 static const bool PARTIDA_AUTOMATICA_LORA = true;
 
 // Somente para instalacao COM boia de corte maximo e protecao contra seco.
-// R034/R035/R036: build EXCLUSIVAMENTE de bancada, sem energizar reles.
-static constexpr bool PERMITIR_ACIONAMENTO_FISICO = false;
-static constexpr bool SIMULACAO_BANCADA = true;
-static_assert(!PERMITIR_ACIONAMENTO_FISICO, "R4-P4: proibido acionamento fisico");
+// R034/R035/R036: perfil de campo nao validado, partidas bloqueadas.
+// Controlador real presente. Este perfil NAO foi validado para a motobomba.
+// Bloqueio fixo de liberacao de campo, sem comando remoto para modifica-lo.
+static const volatile bool PERFIL_OPERACIONAL_VALIDADO = false;
 // 10 min = pratica historica relatada; limites de janela abaixo SAO SINTETICOS
 // para exercitar a logica, NAO especificacao do motor nem autorizacao de campo.
 static constexpr uint64_t REPOUSO_MS = 600000ULL;
@@ -455,12 +455,13 @@ bool enfileirarAlerta(const char* chat, const String &texto) {
 void notificarAlerta(const String &texto) { enfileirarAlerta(TG_GRUPO, texto); }
 
 
-// ====== ANTICICLAGEM R034/R035/R036 (somente simulacao de bancada) ======
+// ====== ANTICICLAGEM R034/R035/R036 ======
 // Todos os campos abaixo, exceto objeto Preferences, protegidos por motorMux.
 // Janela inteira apos TODO boot: nao confiar em UTC, nem em historico parcial.
 // NVS separada: contador duravel de reservas, gravado antes de qualquer pulso.
 static Preferences prefsProt;
 static bool protNvsOk = false, partidaEmAndamento = false;
+static uint64_t auxiliarDesligaAte = 0;
 static uint32_t geracaoPartida = 0, reservasDuraveis = 0, abortadasProt = 0, partidasProt = 0;
 static uint64_t repousoAte = 0, entreAte = 0, bootAte = 0;
 static uint64_t partidasJanela[LIMITE_PARTIDAS] = {};
@@ -478,7 +479,7 @@ uint64_t prazoPartidaSobLock(uint64_t agora) {
   return prazo;
 }
 bool anticiclagemSobLock(uint64_t agora) {
-  return !protNvsOk || agora < prazoPartidaSobLock(agora);
+  return !PERFIL_OPERACIONAL_VALIDADO || !protNvsOk || agora < prazoPartidaSobLock(agora);
 }
 bool anticiclagemBloqueia() {
   portENTER_CRITICAL(&motorMux);
@@ -500,7 +501,7 @@ bool anticiclagemComando(uint32_t recebido, uint32_t dataTelegram, int64_t utc) 
   }
   const uint64_t chegada = agora >= idade ? agora-idade : 0;
   portENTER_CRITICAL(&motorMux);
-  const bool b = !protNvsOk || partidaEmAndamento || chegada < prazoPartidaSobLock(agora);
+  const bool b = !PERFIL_OPERACIONAL_VALIDADO || !protNvsOk || partidaEmAndamento || chegada < prazoPartidaSobLock(agora);
   portEXIT_CRITICAL(&motorMux);
   return b;
 }
@@ -539,12 +540,12 @@ String diagnosticoAnticiclagem() {
   uint8_t ativos=0;
   for (uint8_t i=0;i<qtdJanela;i++) if (agora>=partidasJanela[i] && agora-partidasJanela[i]<JANELA_PARTIDAS_MS) ativos++;
   portEXIT_CRITICAL(&motorMux);
-  String t="BANCADA SIMULADA - GPIOs OFF; sem feedback fisico\n";
-  t += "Anticiclagem: " + String(!ok ? "NVS FALHA" : (pend ? "RESERVA" : (prazo>agora ? "BLOQUEADA" : "LIVRE")));
+  String t="CONTROLADOR FISICO - sem feedback de rotacao/corrente\n";
+  t += "Anticiclagem: " + String(!PERFIL_OPERACIONAL_VALIDADO ? "PERFIL NAO VALIDADO" : (!ok ? "NVS FALHA" : (pend ? "RESERVA" : (prazo>agora ? "BLOQUEADA" : "LIVRE"))));
   t += " | restante s: " + String((unsigned long)(prazo>agora ? (prazo-agora+999)/1000 : 0));
   t += "\nOrigem: " + String(causa);
-  t += " | reservas NVS: " + String(res) + " | partidas sim: " + String(part) + " | abortadas: " + String(abort);
-  t += "\nJanela sintetica: " + String(ativos) + "/" + String(LIMITE_PARTIDAS) + " em 60 min; minimo OFF 10 min; boot 60 min.";
+  t += " | reservas NVS: " + String(res) + " | comandos de partida: " + String(part) + " | abortadas: " + String(abort);
+  t += "\nJanela provisoria NAO validada: " + String(ativos) + "/" + String(LIMITE_PARTIDAS) + " em 60 min; minimo OFF 10 min; boot 60 min.";
   t += "\nAlertas aceitos TG/falhas (RAM): " + String(__atomic_load_n(&alertasEntregues,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&alertasPerdidos,__ATOMIC_RELAXED)) + " | comandos descartados: " + String(__atomic_load_n(&comandosDescartados,__ATOMIC_RELAXED));
   return t;
 }
@@ -554,6 +555,7 @@ String motivoAnticiclagem() {
   const uint64_t prazo=prazoPartidaSobLock(agora);
   const bool ok=protNvsOk, pend=partidaEmAndamento;
   portEXIT_CRITICAL(&motorMux);
+  if (!PERFIL_OPERACIONAL_VALIDADO) return "Perfil operacional nao validado; partida bloqueada.";
   if (!ok) return "Anticiclagem: falha NVS; partida bloqueada.";
   if (pend) return "Anticiclagem: reserva em andamento.";
   if (prazo<=agora) return "Anticiclagem: comando anterior a liberacao ou horario ambiguo. Envie novo comando.";
@@ -563,18 +565,35 @@ String motivoAnticiclagem() {
 // ====== RELES / FALHA SEGURA ======
 // PARADA IMEDIATA: para watchdog, falha, OTA e inicializacao.
 // Nao espera 50 ms; nunca bloquear a tarefa de seguranca.
+// Somente sob motorMux. GPIO26 ja esta OFF na parada normal.
+void finalizarAuxiliarSobLock() {
+  digitalWrite(PIN_FREIO, LOW);
+  const uint64_t ate = agoraMonoMs()+REPOUSO_MS;
+  if (ate>repousoAte) repousoAte=ate;
+  auxiliarDesligaAte=0;
+  sequenciaDesligamento=false;
+}
+// Somente sob motorMux. Primeiro cortar principal; nunca esperar no lock.
+void iniciarParadaNormalSobLock() {
+  registrarParadaSobLock(false);
+  digitalWrite(PIN_LIGAR,HIGH);
+  motorLigado=false; inicioMotorMs=0;
+  sequenciaDesligamento=true;
+  auxiliarDesligaAte=agoraMonoMs()+50ULL;
+}
 void desligarSaidas() {
   portENTER_CRITICAL(&motorMux);
+  const bool sequenciaPendente=sequenciaDesligamento;
   sequenciaDesligamento = true;
   if (motorLigado || partidaEmAndamento) registrarParadaSobLock(!motorLigado);
   digitalWrite(PIN_LIGAR, HIGH);
-  digitalWrite(PIN_FREIO, LOW);
   motorLigado = false;
   inicioMotorMs = 0;
   modoManual = false;
   inicioModoManualMs = 0;
   autoLoRaArmado = false;
-  sequenciaDesligamento = false;
+  if (sequenciaPendente) finalizarAuxiliarSobLock();
+  else { digitalWrite(PIN_FREIO,LOW); auxiliarDesligaAte=0; sequenciaDesligamento=false; }
   portEXIT_CRITICAL(&motorMux);
 }
 
@@ -592,7 +611,7 @@ bool otaOuFatalBloqueiaPartida() {
   return bloqueioOTA || otaEmCurso || otaGithubSolicitada || otaArduinoEmCurso || confirmacaoOTA || falhaFatalSetup;
 }
 bool permiteLigar() {
-  return SIMULACAO_BANCADA && !anticiclagemBloqueia() &&
+  return PERFIL_OPERACIONAL_VALIDADO && !anticiclagemBloqueia() &&
          !motorLigado && !sequenciaDesligamento && !travaSeguranca && !bloqueioOTA && !tripAssincrono &&
          !otaOuFatalBloqueiaPartida() && wifiRecenteParaPartida() && nivelPermitePartida();
 }
@@ -603,7 +622,7 @@ String diagnostico();
 
 String motivoRecusaPartida() {
   if (motorLigado) return "A bomba ja esta ligada.";
-  if (!SIMULACAO_BANCADA) return "Acionamento fisico desabilitado.";
+  if (!PERFIL_OPERACIONAL_VALIDADO) return "Perfil operacional nao validado; partida bloqueada.";
   if (anticiclagemBloqueia()) return motivoAnticiclagem();
   if (falhaFatalSetup) return "Falha fatal de inicializacao; partida bloqueada.";
   if (otaOuFatalBloqueiaPartida()) return "Atualizacao OTA bloqueando a partida.";
@@ -629,7 +648,21 @@ String motivoRecusaPartida() {
 // dentro da secao critica. Nao usar esta rotina para parada de emergencia.
 // Chamar somente com motorMux adquirido. Trip tem um unico produtor logico.
 void avaliarCorteSobLock(uint32_t agora, bool expirarManualParado) {
-  if (tripAssincrono || sequenciaDesligamento) return;
+  // Servico no loop E na tarefa de seguranca: auxiliar nunca depende de rede.
+  if (sequenciaDesligamento) {
+    uint8_t emergencia=0;
+    if ((uint32_t)(agora-ultimoLoopMs)>LIMITE_LOOP_PARADO_MS) emergencia=2;
+    else if (bloqueioOTA || otaEmCurso) emergencia=3;
+    else if (!ultimoWifiOkMs || (uint32_t)(agora-ultimoWifiOkMs)>=LIMITE_SEM_WIFI_MS) emergencia=4;
+    else if (falhaRadioCorte) emergencia=6;
+    if (emergencia || agoraMonoMs()>=auxiliarDesligaAte) finalizarAuxiliarSobLock();
+    if (emergencia) {
+      travaSeguranca=true; modoManual=false; inicioModoManualMs=0; autoLoRaArmado=false;
+      if (!tripAssincrono || motivoTrip==8 || motivoTrip==10) { motivoTrip=emergencia; tripAssincrono=true; }
+    }
+    return;
+  }
+  if (tripAssincrono) return;
   const bool fimManual = modoManual &&
     (uint32_t)(agora - inicioModoManualMs) >= DURACAO_MANUAL_MS;
   uint8_t motivo = 0;
@@ -668,12 +701,8 @@ bool desligarBomba(const String &motivo, bool notificarGrupo = true) {
   autoLoRaArmado = false;
   const bool estavaLigada = motorLigado && !tripAssincrono;
   if (estavaLigada) {
-    sequenciaDesligamento = true;
-    registrarParadaSobLock(false);
-    digitalWrite(PIN_LIGAR, HIGH);
-    motorLigado = false;
-    inicioMotorMs = 0;
-  } else if (!tripAssincrono) {
+    iniciarParadaNormalSobLock();
+  } else if (!tripAssincrono && !sequenciaDesligamento) {
     if (partidaEmAndamento) registrarParadaSobLock(true);
     // Mesmo parado, reafirmar saidas seguras sem alterar a ultima razao.
     digitalWrite(PIN_LIGAR, HIGH); digitalWrite(PIN_FREIO, LOW);
@@ -682,10 +711,7 @@ bool desligarBomba(const String &motivo, bool notificarGrupo = true) {
   if (!estavaLigada) return false; // nao sobrescrever a razao de um trip
   delay(50);
   portENTER_CRITICAL(&motorMux);
-  digitalWrite(PIN_FREIO, LOW);
-  // Repouso integral contado apos concluir a sequencia normal.
-  repousoAte=agoraMonoMs()+REPOUSO_MS;
-  sequenciaDesligamento = false;
+  if (sequenciaDesligamento && agoraMonoMs()>=auxiliarDesligaAte) finalizarAuxiliarSobLock();
   portEXIT_CRITICAL(&motorMux);
   ultimaRazao = motivo;
   if (notificarGrupo) publicarRelatorio(TG_GRUPO,true);
@@ -694,10 +720,10 @@ bool desligarBomba(const String &motivo, bool notificarGrupo = true) {
 }
 
 // Somente um comando externo NOVO e autorizado pode iniciar ciclo.
-// Reserva antes de qualquer acionamento; nenhum GPIO ativo neste build.
+// Reserva antes de qualquer acionamento; perfil validado obrigatorio.
 // As duas etapas revalidam token, protecoes e nivel. NVS sempre fora do lock.
 bool guardasPartidaSobLock() {
-  return SIMULACAO_BANCADA && !motorLigado && !sequenciaDesligamento &&
+  return PERFIL_OPERACIONAL_VALIDADO && !motorLigado && !sequenciaDesligamento &&
     !travaSeguranca && !bloqueioOTA && !tripAssincrono && !otaEmCurso &&
     !otaGithubSolicitada && !otaArduinoEmCurso && !confirmacaoOTA && !falhaFatalSetup &&
     ultimoWifiOkMs!=0 && (uint32_t)(millis()-ultimoWifiOkMs)<=5000UL && nivelPermitePartida();
@@ -721,6 +747,12 @@ bool prazoPartidaValido(bool validar, uint32_t recebido, uint32_t data, uint64_t
 bool prazoLocalPartida(bool validar,uint32_t recebido,uint64_t limiteRemoto) {
   return !validar || ((uint32_t)(millis()-recebido)<=15000UL && agoraMonoMs()<limiteRemoto);
 }
+bool verificarRadioAntesParse(uint32_t agora);
+// Apenas loop: readback completo antes de cada etapa fisica, SPI fora do lock.
+bool radioVerificadoParaPartida() {
+  amostraRadioFeita=false;
+  return verificarRadioAntesParse(millis()) && !radioBloqueiaPartida();
+}
 void ligarBomba(bool validarPrazo, uint32_t recebidoMs, uint32_t dataTelegram, uint32_t geracaoEsperada) {
   uint64_t limiteRemoto=UINT64_MAX;
   if (!permiteLigar() || !wifiRecenteParaPartida() || !prazoPartidaValido(validarPrazo,recebidoMs,dataTelegram,limiteRemoto)) return;
@@ -736,6 +768,7 @@ void ligarBomba(bool validarPrazo, uint32_t recebidoMs, uint32_t dataTelegram, u
   const bool gravou=anterior<UINT32_MAX-1 &&
     prefsProt.putUInt("reservas",anterior+1)==sizeof(uint32_t) &&
     prefsProt.getUInt("reservas",UINT32_MAX)==anterior+1;
+  const bool radio1=radioVerificadoParaPartida();
   const bool wifi1=wifiRecenteParaPartida();
   const bool prazo1=prazoPartidaValido(validarPrazo,recebidoMs,dataTelegram,limiteRemoto);
   portENTER_CRITICAL(&motorMux);
@@ -753,7 +786,7 @@ void ligarBomba(bool validarPrazo, uint32_t recebidoMs, uint32_t dataTelegram, u
     else protNvsOk=false;
   }
   const bool pode=gravou && protNvsOk && partidaEmAndamento && geracaoPartida==token &&
-    wifi1 && prazo1 && prazoLocalPartida(validarPrazo,recebidoMs,limiteRemoto) && geracaoParadaRede==geracaoEsperada && guardasPartidaSobLock();
+    radio1 && wifi1 && prazo1 && prazoLocalPartida(validarPrazo,recebidoMs,limiteRemoto) && geracaoParadaRede==geracaoEsperada && guardasPartidaSobLock();
   if (!pode) {
     if (partidaEmAndamento && geracaoPartida==token) registrarParadaSobLock(true);
     if(gravou) { entreAte=reserva+ENTRE_PARTIDAS_MS; if(repousoAte<reserva+REPOUSO_MS) repousoAte=reserva+REPOUSO_MS; }
@@ -761,25 +794,32 @@ void ligarBomba(bool validarPrazo, uint32_t recebidoMs, uint32_t dataTelegram, u
   }
   // A propria reserva consome a vaga; nao recontar a janela no commit.
   entreAte=reserva+ENTRE_PARTIDAS_MS;
-  // SIMULACAO: GPIO26 HIGH e GPIO27 LOW permanecem inalterados.
+  // Reserva duravel e todas as guardas confirmadas ANTES do auxiliar.
+  digitalWrite(PIN_FREIO,HIGH);
+  const uint64_t auxiliarAtivoDesde=agoraMonoMs();
   portEXIT_CRITICAL(&motorMux);
   delay(50);
+  const bool radio2=radioVerificadoParaPartida();
   const bool wifi2=wifiRecenteParaPartida();
   const bool prazo2=prazoPartidaValido(validarPrazo,recebidoMs,dataTelegram,limiteRemoto);
   portENTER_CRITICAL(&motorMux);
-  const bool commit=partidaEmAndamento && geracaoPartida==token && protNvsOk && wifi2 && prazo2 && prazoLocalPartida(validarPrazo,recebidoMs,limiteRemoto) && geracaoParadaRede==geracaoEsperada && guardasPartidaSobLock();
+  const bool commit=partidaEmAndamento && geracaoPartida==token && protNvsOk && radio2 && agoraMonoMs()-auxiliarAtivoDesde>=50ULL && wifi2 && prazo2 && prazoLocalPartida(validarPrazo,recebidoMs,limiteRemoto) && geracaoParadaRede==geracaoEsperada && guardasPartidaSobLock();
   if(commit) {
     partidaEmAndamento=false; inicioMotorMs=millis();
     entreAte=agoraMonoMs()+ENTRE_PARTIDAS_MS;
     primeiroDefeitoCicloFeito=false; primeiroDefeitoCicloMs=0;
     primeiraFalhaConfirmadaCicloFeita=false; primeiraFalhaConfirmadaCicloMs=0;
+    digitalWrite(PIN_LIGAR,LOW);
     motorLigado=true; ++seqEstadoMotor; aguardaNivelPosParada=false; partidasProt++;
-  } else if(partidaEmAndamento && geracaoPartida==token) registrarParadaSobLock(true);
+  } else if(partidaEmAndamento && geracaoPartida==token) {
+    digitalWrite(PIN_LIGAR,HIGH); digitalWrite(PIN_FREIO,LOW);
+    registrarParadaSobLock(true);
+  }
   portEXIT_CRITICAL(&motorMux);
   if (!commit) return;
-  ultimaRazao="EM SIMULACAO";
+  ultimaRazao="COMANDO DE ACIONAMENTO ATIVO";
   if (motorLigado && !tripAssincrono) publicarRelatorio(TG_GRUPO,true);
-  Serial.println("[BANCADA] Partida SIMULADA; GPIOs OFF");
+  Serial.println("[MOTOR] Comando de acionamento ativo; sem feedback fisico");
 }
 
 // Recepcao de /desligar autorizada na rede: nao depende da fila de comandos.
@@ -789,9 +829,13 @@ void solicitarParadaRede(bool privado, bool backlog = false) {
   ++geracaoParadaRede;
   avaliarCorteSobLock(millis(),false);
   const bool haviaCiclo=motorLigado || partidaEmAndamento;
-  if (haviaCiclo) registrarParadaSobLock(!motorLigado);
-  digitalWrite(PIN_LIGAR,HIGH);
-  if (!sequenciaDesligamento) digitalWrite(PIN_FREIO,LOW);
+  if (motorLigado && !backlog) iniciarParadaNormalSobLock();
+  else {
+    if (haviaCiclo) registrarParadaSobLock(!motorLigado);
+    digitalWrite(PIN_LIGAR,HIGH);
+    if (backlog && sequenciaDesligamento) finalizarAuxiliarSobLock();
+    else if (!sequenciaDesligamento) digitalWrite(PIN_FREIO,LOW);
+  }
   motorLigado=false; inicioMotorMs=0; modoManual=false; inicioModoManualMs=0; autoLoRaArmado=false;
   if (!tripAssincrono && haviaCiclo) { motivoTrip=backlog ? 11 : 8; tripAssincrono=true; if (backlog) travaSeguranca=true; }
   if (privado) confirmaParadaPrivado=true;
@@ -810,9 +854,12 @@ void solicitarCheioRede(const ComandoRede &cmd) {
   autoLoRaArmado=false;
   if (!ignorarCheioManual()) {
     const bool haviaCiclo=motorLigado || partidaEmAndamento;
-    if (haviaCiclo) registrarParadaSobLock(!motorLigado);
-    digitalWrite(PIN_LIGAR,HIGH);
-    if (!sequenciaDesligamento) digitalWrite(PIN_FREIO,LOW);
+    if (motorLigado) iniciarParadaNormalSobLock();
+    else {
+      if (haviaCiclo) registrarParadaSobLock(true);
+      digitalWrite(PIN_LIGAR,HIGH);
+      if (!sequenciaDesligamento) digitalWrite(PIN_FREIO,LOW);
+    }
     motorLigado=false; inicioMotorMs=0; modoManual=false; inicioModoManualMs=0;
     if (haviaCiclo && !tripAssincrono) { motivoTrip=10; tripAssincrono=true; }
   }
@@ -930,7 +977,7 @@ String relatorioFormatado(const String &titulo, bool incluirBoot, uint32_t *seqC
   const bool complemento=titulo=="NIVEL DA CAIXA ATUALIZADO";
   String s;
   s.reserve(650);
-  s = "📌 <b>BANCADA SIMULADA - " + (titulo.startsWith("BOMBA ") ? String(ligada ? "BOMBA LIGADA" : "BOMBA DESLIGADA") : titulo) + "</b>\nGPIOs OFF (motor real nao confirmado)\n";
+  s = "📌 <b>" + (titulo.startsWith("BOMBA ") ? String(ligada ? "BOMBA LIGADA" : "BOMBA DESLIGADA") : titulo) + "</b>\n";
   s += "------------------------------------------\n";
   if (incluirBoot) s += "🔍 <b>BOOT:</b> " + motivoBoot + "\n";
   s += ligada ? "🔋 <b>BOMBA:</b> LIGADA ✅\n" : "🔋 <b>BOMBA:</b> DESLIGADA 🛑\n";
@@ -940,7 +987,8 @@ String relatorioFormatado(const String &titulo, bool incluirBoot, uint32_t *seqC
   else if (armado && PARTIDA_AUTOMATICA_LORA)
     s += "⚙️ <b>MODO:</b> AUTOMATICO (ARMADO) 🤖\n";
   else s += "⚙️ <b>MODO:</b> AUTOMATICO (DESARMADO) 🤖\n";
-  if (travada) s += fatal ? "🔒 <b>PROTECAO:</b> FALHA FATAL (/diagnostico)\n" : "🔒 <b>PROTECAO:</b> TRAVADA (consulte /rearmar no privado)\n";
+  if (!PERFIL_OPERACIONAL_VALIDADO) s += "🔒 <b>PROTECAO:</b> PERFIL NAO VALIDADO\n";
+  else if (travada) s += fatal ? "🔒 <b>PROTECAO:</b> FALHA FATAL (/diagnostico)\n" : "🔒 <b>PROTECAO:</b> TRAVADA (consulte /rearmar no privado)\n";
   s += "⏱️ <b>TIMER PADRAO:</b> " + String(timer / 60000UL) + " min\n";
   s += "------------------------------------------\n";
   }
@@ -1064,7 +1112,7 @@ void supervisionarComplemento() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P4", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P5", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1073,8 +1121,8 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-P4 - DIAGNOSTICO PRIVADO\n";
-  s += "Motor SIMULADO: " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
+  String s = "BOMBA V51.27-R4-P5 - DIAGNOSTICO PRIVADO\n";
+  s += "Motor (comando, sem feedback): " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
   s += "Pacotes validos/invalidos: " + String(pacotesLoRaValidos) + "/" + String(pacotesLoRaInvalidos) + "\n";
@@ -1087,7 +1135,7 @@ String diagnostico() {
   s += "Auto LoRa: " + String(PARTIDA_AUTOMATICA_LORA ? "DISPONIVEL" : "DESATIVADO") +
        " | Armado: " + String(autoLoRaArmado ? "SIM" : "NAO (use /auto)") + "\n";
   s += "Ultima OTA: " + lerUltimoErroOTA() + "\n";
-  s += "Acionamento fisico: BLOQUEADO (bancada)\n";
+  s += String("Perfil de campo: ") + (PERFIL_OPERACIONAL_VALIDADO ? "VALIDADO" : "BLOQUEADO - PARAMETROS PENDENTES") + "\n";
   s += "Timer configurado: " + String(timerEscolhidoMs / 60000UL) +
        " min (persistente: " + String(prefsTimerPronta ? "SIM" : "NAO") + ")\n";
   s += "Protecao: " + String(travaSeguranca ? "TRAVADA" : "LIVRE") + "\n";
@@ -1110,7 +1158,7 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-P4 - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-P5 - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
@@ -1568,7 +1616,7 @@ bool rearmarSeguro(bool comandoAntigo) {
   if (!motorLigado && !sequenciaDesligamento && !radioBloqueiaPartida() && nivelRecente() &&
       nivelAtual(nullptr,nullptr) != NIVEL_INDEFINIDO && !confirmacaoOTA && !otaGithubSolicitada &&
       !otaEmCurso && !otaArduinoEmCurso && !tripAssincrono && !falhaFatalSetup &&
-      SIMULACAO_BANCADA) {
+      PERFIL_OPERACIONAL_VALIDADO) {
     travaSeguranca=false;
     bloqueioOTA=false; // OTA terminada/falha recuperavel; nunca ativa
     modoManual=false; inicioModoManualMs=0; autoLoRaArmado=false;
@@ -1719,7 +1767,7 @@ void tratarComando(const ComandoRede &comando) {
     }
   } else if (c == "/rearmar") {
     if (rearmarSeguro(comandoAntigo))
-      enfileirar(comando.chat, "Rearme aceito (bancada). GPIOs OFF, AUTO DESARMADO; anticiclagem intacta.");
+      enfileirar(comando.chat, "Rearme aceito. Bomba parada, AUTO DESARMADO; anticiclagem intacta.");
     else enfileirar(comando.chat, "Rearme negado. Verifique causa, relogio e /diagnostico.");
 
   } else if (c == "-5" || c == "-5 min" || c == "/tempo -5" || c == "/tempo -5min") {
@@ -1790,8 +1838,8 @@ void tratarComando(const ComandoRede &comando) {
       "Duracao: 15 minutos. Ao terminar, a bomba desliga e o modo retorna "
       "ao AUTOMATICO (DESARMADO).\n" +
       String(SOBREPOR_CHEIO_MANUAL ?
-        "Simula autorizacao manual com caixa cheia. "
-        "GPIOs OFF; envie /ligar apenas para simulacao em bancada." :
+        "Manual permite CHEIO somente com desvio de agua verificado no local. "
+        "Nao dispensa protecoes fisicas; exige supervisao local." :
         "Protecao de caixa cheia mantida."));
     publicarRelatorio(comando.chat,false);
   } else if (c == "/atualizar") {
@@ -2520,7 +2568,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-P4 BANCADA SIMULADA. GPIOs OFF.");
+  Serial.println("[BOOT] V51.27-R4-P5 CANDIDATA OPERACIONAL. Boot OFF; perfil de campo bloqueado.");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
   prefs.begin("bomba51rx", false);  // mesma chave Telegram da V51.07
@@ -2594,7 +2642,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P4",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-P5",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
