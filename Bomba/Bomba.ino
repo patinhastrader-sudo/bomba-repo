@@ -536,15 +536,37 @@ void iniciarProtecaoBancada() {
   repousoAte=agora+REPOUSO_MS; bootAte=agora+JANELA_PARTIDAS_MS;
   entreAte=agora+ENTRE_PARTIDAS_MS;
   protNvsOk=prefsProt.begin("bombaProt",false);
+  
+void iniciarProtecaoBancada() {
+  const uint64_t agora = agoraMonoMs();
+
+  repousoAte = agora + REPOUSO_MS;
+  bootAte = agora + JANELA_PARTIDAS_MS;
+  entreAte = agora + ENTRE_PARTIDAS_MS;
+
+  protNvsOk = prefsProt.begin("bombaProt", false);
+
   if (protNvsOk && prefsProt.isKey("reservas")) {
-    reservasDuraveis=prefsProt.getUInt("reservas",UINT32_MAX);
-    if (reservasDuraveis==UINT32_MAX) protNvsOk=false;
+    reservasDuraveis = prefsProt.getUInt("reservas", UINT32_MAX);
+    if (reservasDuraveis == UINT32_MAX) protNvsOk = false;
   }
+
   if (protNvsOk && prefsProt.isKey("radioCarga")) {
-    cortesRadioCarga=prefsProt.getUInt("radioCarga",UINT32_MAX);
-    if (cortesRadioCarga==UINT32_MAX) protNvsOk=false;
+    cortesRadioCarga = prefsProt.getUInt("radioCarga", UINT32_MAX);
+    if (cortesRadioCarga == UINT32_MAX) protNvsOk = false;
+  }
+
+  // Boot curto antes da primeira reserva registrada.
+  if (protNvsOk &&
+      reservasDuraveis == 0 &&
+      cortesRadioCarga == 0 &&
+      esp_reset_reason() == ESP_RST_SW) {
+    repousoAte = agora + 30000ULL;
+    entreAte = agora + 30000ULL;
+    bootAte = agora + 30000ULL;
   }
 }
+
 String diagnosticoAnticiclagem() {
   const uint64_t agora=agoraMonoMs();
   portENTER_CRITICAL(&motorMux);
