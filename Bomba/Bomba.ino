@@ -531,12 +531,7 @@ void registrarParadaSobLock(bool abortada) {
 }
 // O contador em NVS e monotono. Se faltar energia apos reserva, conta como
 // tentativa. Toda inicializacao espera janela inteira, sem reconstruir por UTC.
-void iniciarProtecaoBancada() {
-  const uint64_t agora = agoraMonoMs();
-  repousoAte=agora+REPOUSO_MS; bootAte=agora+JANELA_PARTIDAS_MS;
-  entreAte=agora+ENTRE_PARTIDAS_MS;
-  protNvsOk=prefsProt.begin("bombaProt",false);
-  
+
 void iniciarProtecaoBancada() {
   const uint64_t agora = agoraMonoMs();
 
