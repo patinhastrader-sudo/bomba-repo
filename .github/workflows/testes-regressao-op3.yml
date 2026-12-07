@@ -1,0 +1,51 @@
+name: Testes de Regressao OP3 (Sem Publicacao OTA)
+
+on:
+  push:
+    branches:
+      - teste-firmware
+      - main
+    paths:
+      - 'Bomba/Bomba.ino'
+      - 'tests/**'
+      - 'python/**'
+      - '.github/workflows/testes-regressao-op3.yml'
+  pull_request:
+    paths:
+      - 'Bomba/Bomba.ino'
+      - 'tests/**'
+      - 'python/**'
+      - '.github/workflows/testes-regressao-op3.yml'
+  workflow_dispatch:
+
+# Somente leitura: este workflow NUNCA assina, NUNCA publica BIN/SIG e NUNCA altera branch.
+permissions:
+  contents: read
+
+jobs:
+  testes-regressao-software:
+    name: Bateria C++ (host) + R023 + Python (/parar_cheio)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositorio
+        uses: actions/checkout@v4
+
+      - name: Verificar ferramentas (g++ e python3)
+        run: |
+          g++ --version
+          python3 --version
+
+      - name: Executar bateria completa de regressao
+        run: |
+          chmod +x tests/run_all_tests.sh
+          set -o pipefail
+          ./tests/run_all_tests.sh Bomba/Bomba.ino 2>&1 | tee resultados_testes_regressao.txt
+
+      - name: Arquivar log completo dos resultados (somente relatorio)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-testes-regressao-op3
+          path: resultados_testes_regressao.txt
+          retention-days: 30
