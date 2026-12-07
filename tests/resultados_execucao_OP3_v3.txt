@@ -1,0 +1,295 @@
+============================================================
+BATERIA DE REGRESSAO BOMBA V51.27-R4-OP3
+Firmware alvo: /mnt/data/BOMBA_V51_27_R4_OP3_v3.ino
+============================================================
+
+[1/5] Compilando e executando Suite 1 (OP3 Base T01-T21)...
+In file included from /mnt/data/op3_regressao_reconstruida/tests/test_common.hpp:6,
+                 from /mnt/data/op3_regressao_reconstruida/tests/test_op3_v1_base.cpp:7:
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: In function 'void tarefaSeguranca(void*)':
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:1225:28: warning: unused parameter 'arg' [-Wunused-parameter]
+ 1225 | void tarefaSeguranca(void *arg) {
+      |                      ~~~~~~^~~
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: In function 'void tarefaRede(void*)':
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:3096:23: warning: unused parameter 'arg' [-Wunused-parameter]
+ 3096 | void tarefaRede(void *arg) {
+      |                 ~~~~~~^~~
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: At global scope:
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:2737:13: warning: 'bool credencialCompiladaValida(const char*)' defined but not used [-Wunused-function]
+ 2737 | static bool credencialCompiladaValida(const char *s) {
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~
+=== SUITE 1: OP3 BASE (T01-T21) ADAPTADA A OP3-v3 ===
+[PASS] T01-1: boot software confirmado
+[PASS] T01-2: boot curto 30s preservado
+[PASS] T01-3: boot limpo sem trava manual
+[PASS] T01-4: historico desconhecido nao ativa AUTO sozinho
+[PASS] T01-5: diagnostico exibe boot 30s real
+[PASS] T01-6: origem exibe BOOT CONDICIONAL 30S
+[PASS] T02-1: familiar em /manual recebe aviso no grupo
+[PASS] T02-2: /manual de familiar nao entra em filaComandos
+[PASS] T02-3: familiar nao pode /atualizar
+[PASS] T03-1: familiar arma /automatico no grupo
+[PASS] T03-2: AUTO_NVS_ARMADO persistido em bombaProt
+[PASS] T04-1: 1o VAZIO nao liga
+[PASS] T04-2: 2o VAZIO >= 8s liga bomba
+[PASS] T04-3: GPIOs fisicos acionados (27 HIGH, 26 LOW)
+[PASS] T04-4: AUTO permanece armado durante bombeamento
+[PASS] T04-5: LORA CHEIO desliga bomba
+[PASS] T04-6: GPIOs fisicos desligados
+[PASS] T04-7: AUTO permanece armado apos LORA CHEIO
+[PASS] T05-1: anticiclagem impede religamento
+[PASS] T05-2: anticiclagem NAO desarma AUTO
+[PASS] T05-3: VAZIO durante impedimento nao e acumulado
+[PASS] T05-4: apos liberar anticiclagem exige 2 NOVOS VAZIO (1o nao liga)
+[PASS] T05-5: 2o NOVO VAZIO liga segundo ciclo continuo automaticamente
+[PASS] T05-6: AUTO segue armado
+[PASS] T06-1: /desligar de familiar para a bomba
+[PASS] T06-2: /desligar desarma AUTO
+[PASS] T06-3: PARADA_INT persistida em NVS
+[PASS] T07-1: boot com reservas/POWERON aplica 60 min conservador
+[PASS] T07-2: reboot apos /desligar mantem AUTO desarmado
+[PASS] T07-3: parada intencional nao cria trava de falha grave
+[PASS] T07-4: diagnostico exibe boot 60 min real
+[PASS] T08-1: familiar reativa /auto durante boot 60 min
+[PASS] T08-2: /auto durante bloqueio nao liga bomba
+[PASS] T09-1: reboot em repouso preserva AUTO autorizado anteriormente
+[PASS] T09-2: reboot normal nao trava protecao
+[PASS] T09-3: boot 60 min continua bloqueando partidas
+[PASS] T10-1: 1a suspeita bloqueia partida
+[PASS] T10-2: falha confirmada em repouso ativa falhaRadioAtiva
+[PASS] T10-3: falha em repouso NAO ativa falhaRadioCorte nem cortesRadioCarga
+[PASS] T10-4: falha em repouso NAO ativa travaSeguranca
+[PASS] T10-5: falha em repouso NAO desarma AUTO
+[PASS] T10-6: episodiosRadio incrementado (novoEpisodio correto)
+[PASS] T10-7: partidas bloqueadas enquanto radio em falha OFF
+[PASS] T10-8: readback OK vai para RAD_AGUARDA_PACOTE
+[PASS] T10-9: ainda bloqueia partida antes de novo pacote fisico
+[PASS] T10-10: pacote de recuperacao NAO aciona reles
+[PASS] T10-11: radio volta a RAD_OK
+[PASS] T10-12: recValidadaRadio incrementado
+[PASS] T10-13: operacao normal restabelecida sem /rearmar
+[PASS] T10-14: aviso privado de recuperacao enviado (foiFalha correto)
+[PASS] T11-1: recuperacao OFF nunca limpa trava de outra falha
+[PASS] T11-2: aviso informa que protecao permanece travada
+[PASS] T12-1: familiar consegue /ligar no grupo
+[PASS] T13-1: falha radio em ciclo corta motor imediatamente
+[PASS] T13-2: falha em ciclo trava e desarma AUTO
+[PASS] T13-3: radioCarga persistido em NVS
+[PASS] T13-4: FALHA_GRAVE persistida em NVS
+[PASS] T13-5: reboot nao elimina trava de falha grave
+[PASS] T14-1: ESP_RST_PANIC trava e nega boot curto 30s
+[PASS] T15-1: relatorio cabe em MsgRede::texto[1024]
+[PASS] T15-2: diagnosticoAnticiclagem cabe em MsgRede::texto[1024]
+[PASS] T16-1: ciclo AUTO iniciado
+[PASS] T16-2: CHEIO Python desliga bomba
+[PASS] T16-3: CHEIO Python preserva AUTO continuo
+[PASS] T17-1: familiar NAO consegue ligar bomba com caixa CHEIA
+[PASS] T18-1: FALHA_GRAVE gravada
+[PASS] T18-2: /rearmar limpa FALHA_GRAVE sem ativar AUTO
+[PASS] T19-1: AUTO armado
+[PASS] T19-2: /desligar em OFF desarma AUTO e persiste PARADA_INT
+[PASS] T20-1: /status de familiar no grupo processado
+[PASS] T21-1: dono ativa /manual
+[PASS] T21-2: familiar enviando /auto NAO encerra /manual do administrador (C4)
+[PASS] T21-3: administrador enviando /auto encerra /manual desarmado
+SIZES: relatorio=570 diag=981 diagRadio=785 diagAnti=455
+SUITE 1 RESULTADO: PASS=73 FAIL=0
+
+[2/5] Compilando e executando Suite 2 (OP3 C1-C4 + Regressoes R1-R5)...
+In file included from /mnt/data/op3_regressao_reconstruida/tests/test_common.hpp:6,
+                 from /mnt/data/op3_regressao_reconstruida/tests/test_op3_v2_c1_c4.cpp:6:
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: In function 'void tarefaSeguranca(void*)':
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:1225:28: warning: unused parameter 'arg' [-Wunused-parameter]
+ 1225 | void tarefaSeguranca(void *arg) {
+      |                      ~~~~~~^~~
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: In function 'void tarefaRede(void*)':
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:3096:23: warning: unused parameter 'arg' [-Wunused-parameter]
+ 3096 | void tarefaRede(void *arg) {
+      |                 ~~~~~~^~~
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: At global scope:
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:2737:13: warning: 'bool credencialCompiladaValida(const char*)' defined but not used [-Wunused-function]
+ 2737 | static bool credencialCompiladaValida(const char *s) {
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~
+=== SUITE 2: OP3 C1-C4 + REGRESSOES R1-R5 ADAPTADA A OP3-v3 ===
+[PASS] C1-1: AUTO armado e persistido
+[PASS] C1-2: bomba ligada e cicloAtivo=1 na NVS
+[PASS] C1-3: nivel LoRa agora antigo (>90s)
+[PASS] C1-4: /parar_cheio corta bomba imediatamente mesmo em drenagem
+[PASS] C1-5: /parar_cheio PRESERVA AUTO continuo e NVS ARMADO
+[PASS] C1-6: cicloAtivo limpo apos parada normal
+[PASS] C1-7: /parar_cheio NAO inventa medicao recente
+[PASS] C1-8: relatorio de parada com nivel antigo arma complemento unico
+[PASS] C1-9: relatorio imediato de /parar_cheio exibe AGUARDANDO ATUALIZACAO
+[PASS] C1-10: primeiro pacote LoRa valido emite complemento NIVEL DA CAIXA ATUALIZADO
+[PASS] C1-11: /parar_cheio restrito ao administrador
+[PASS] C1-12: dono liga em /manual com caixa CHEIA
+[PASS] C1-13: /parar_cheio NAO corta /manual vigente do dono
+[PASS] C1-14: /desligar humano corta /manual e persiste PARADA_INT
+[PASS] C2-1: falha NVS em /auto reverte autoLoRaArmado
+[PASS] C2-2: /auto informa falha de persistencia ao chat
+[PASS] C2-3: errosAutoNvs contabilizado
+[PASS] C2-4: /auto persiste apos NVS voltar
+[PASS] C2-5: /desligar desarma RAM imediatamente mesmo com falha NVS
+[PASS] C2-6: falha ao gravar PARADA_INT sobre ARMADO ativa fail-closed
+[PASS] C2-7: falha NVS envia ALERTA NVS na fila critica
+[PASS] C2-8: /desligar informa explicitamente que nao persistiu na NVS
+[PASS] C2-9: retry apos 5s persiste PARADA_INT
+[PASS] C2-10: bloqueio NVS limpo apos confirmacao
+[PASS] C2-11: ciclo ativo gravado antes do GPIO
+[PASS] C2-12: GPIO cortado imediatamente sem esperar NVS
+[PASS] C2-13: boot detectou cicloAtivo=1
+[PASS] C2-14: perda de energia com ciclo em aberto NAO restaura AUTO
+[PASS] C2-15: boot conservador 60 min aplicado
+[PASS] C2-16: boot limpa autoModo inseguro e cicloAtivo na NVS
+[PASS] C2-17: segundo reboot nao ressuscita AUTO antigo
+[PASS] C2-18: ciclo normal iniciado
+[PASS] C2-19: ciclo normal encerrado limpa cicloAtivo=0 mantendo ARMADO
+[PASS] C2-20: queda de energia em repouso limpo PRESERVA AUTO continuo
+[PASS] C3-1: bomba ligada
+[PASS] C3-2: falha grave grava AUTO_NVS_FALHA_GRAVE
+[PASS] C3-3: /desligar NAO sobrescreve AUTO_NVS_FALHA_GRAVE
+[PASS] C3-4: agendar DESCONHECIDO NAO sobrescreve FALHA_GRAVE
+[PASS] C3-5: reboot apos /desligar mantem trava de falha grave
+[PASS] C3-6: /rearmar negado e revertido se NVS falhar ao limpar FALHA_GRAVE
+[PASS] C3-7: /rearmar autorizado limpa FALHA_GRAVE e mantem AUTO desarmado
+[PASS] C4-1: 1o VAZIO contado
+[PASS] C4-2: 1o VAZIO anterior a parada foi invalidado
+[PASS] C4-3: ligarBomba(origemAuto=true) bloqueia se autoLoRaArmado virou false
+[PASS] C4-4: dono ativa /manual com caixa CHEIA
+[PASS] C4-5: familiar NAO consegue usar excecao de caixa cheia do /manual ativo
+[PASS] C4-6: mensagem clara explicando bloqueio do modo MANUAL para familiar
+[PASS] C4-7: familiar enviando /auto nao derruba /manual ativo do administrador
+[PASS] C4-8: administrador continua conseguindo /ligar no /manual com caixa CHEIA
+[PASS] R1-1: falha SX1278 em OFF bloqueia sem travar e preserva AUTO
+[PASS] R1-2: readback OK vai a RAD_AGUARDA_PACOTE
+[PASS] R1-3: pacote de recuperacao valida radio sem ligar reles
+[PASS] R2-1: bomba ligada em AUTO
+[PASS] R2-2: falha SX1278 em ciclo corta, trava e grava radioCarga + FALHA_GRAVE
+[PASS] R2-3: /desligar posterior nao apaga FALHA_GRAVE nem radioCarga
+[PASS] R3-1: falha NVS ao entrar em /manual cancela /manual e preserva consistencia RAM/NVS
+[PASS] R4-1: bomba ligada
+[PASS] R4-2: /desligar corta imediatamente e ativa fail-closed em erro NVS
+[PASS] R4-3: grupo avisado sobre falha de persistencia apos /desligar em ciclo
+[PASS] R5-1: falha ao gravar cicloAtivo=1 aborta partida antes dos GPIOs
+[PASS] R5-2: GPIO 27 nunca foi energizado quando cicloAtivo falhou na NVS
+[PASS] SIZES: todas as mensagens de diagnostico e relatorio cabem em MsgRede::texto[1024]
+SUITE 2 RESULTADO: PASS=62 FAIL=0
+
+[3/5] Compilando e executando Suite 3 (OP3-v3 Operacional Req 1-8)...
+In file included from /mnt/data/op3_regressao_reconstruida/tests/test_common.hpp:6,
+                 from /mnt/data/op3_regressao_reconstruida/tests/test_op3_v3_operacional.cpp:5:
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: In function 'void tarefaSeguranca(void*)':
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:1225:28: warning: unused parameter 'arg' [-Wunused-parameter]
+ 1225 | void tarefaSeguranca(void *arg) {
+      |                      ~~~~~~^~~
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: In function 'void tarefaRede(void*)':
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:3096:23: warning: unused parameter 'arg' [-Wunused-parameter]
+ 3096 | void tarefaRede(void *arg) {
+      |                 ~~~~~~^~~
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino: At global scope:
+/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino:2737:13: warning: 'bool credencialCompiladaValida(const char*)' defined but not used [-Wunused-function]
+ 2737 | static bool credencialCompiladaValida(const char *s) {
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~
+=== SUITE 3: OP3-v3 REQUISITOS OPERACIONAIS FINAIS (REQ 1-8) ===
+[PASS] REQ1-1: AUTO armado
+[PASS] REQ1-2: familiar liga bomba no AUTO com caixa PELA METADE
+[PASS] REQ2-1: /ligar no AUTO NAO muda para MANUAL nem ativa excecao CHEIO
+[PASS] REQ2-2: /ligar no AUTO NAO desarma autorizacao automatica
+[PASS] REQ3-1: LORA CHEIO desliga normalmente e permanece em AUTO continuo
+[PASS] REQ3-2: cicloAtivo limpo apos CHEIO
+[PASS] REQ1/2-3: familiar liga em AUTO DESARMADO com caixa VAZIA sem virar MANUAL nem armar AUTO
+[PASS] REQ3-3: CHEIO desliga mantendo AUTO DESARMADO
+[PASS] REQ5-1: dono ativou /manual com caixa MEIO
+[PASS] REQ5-2: familiar BLOQUEADO de ligar durante /manual ativo mesmo com caixa MEIO
+[PASS] REQ5-3: mensagem clara explicando que partida normal exige AUTOMATICO
+[PASS] REQ4-1: dono liga em /manual com caixa CHEIA e cicloSobreporCheio=true
+[PASS] REQ4-2: LORA CHEIO ignorado durante ciclo MANUAL do dono
+[PASS] REQ4-3: /parar_cheio ignorado durante ciclo MANUAL do dono
+[PASS] REQ5-4: defesa em profundidade — sem cicloSobreporCheio, CHEIO corta imediatamente
+[PASS] REQ6A-1: timer ajustado para 20 min
+[PASS] REQ6A-2: ciclo iniciado com 20 min registrados
+[PASS] REQ6A-3: corte fisico imediato por TIMER MAXIMO
+[PASS] REQ6A-4: alerta prioritario EXATO enviado ao grupo com (20 MINUTOS)
+[PASS] REQ7-1: trava ativada e AUTO desarmado apos TIMER MAXIMO
+[PASS] REQ7-2: FALHA_GRAVE persistida na NVS
+[PASS] REQ7-3: novos pacotes VAZIO nao religam bomba apos TIMER MAXIMO
+[PASS] REQ7-4: reboot nao libera trava do TIMER MAXIMO
+[PASS] REQ6B-1: timer ajustado para 10 min
+[PASS] REQ6B-2: ciclo MANUAL iniciado com timer 10 min e CHEIO
+[PASS] REQ6B-3: alerta contextualizado em MANUAL com CHEIO (nao acusa boia)
+[PASS] REQ6C-1: bomba ligada (35 min)
+[PASS] REQ6C-2: corte fisico ocorreu mesmo com filaAlertas cheia
+[PASS] REQ6C-3: alertaTimerGrupoPendente armado sob saturacao
+[PASS] REQ6C-4: retry entregou alerta pendente na fila prioritaria
+[PASS] REQ6C-5: mensagem entregue no retry com (35 MINUTOS)
+[PASS] REQ8-1: bomba ligada em AUTO
+[PASS] REQ8-2: /desligar corta imediato e ativa fail-closed se NVS falhar
+[PASS] REQ8-3: ALERTA NVS enviado no privado
+[PASS] REQ8-4: retry persiste PARADA_INT e limpa cicloAtivo=0
+[PASS] REQ8-5: PARADA_INT e cicloAtivo=0 confirmados na NVS
+[PASS] REQ8-6: reboot preserva parada intencional
+[PASS] SIZES: todas as mensagens cabem em MsgRede::texto[1024]
+SUITE 3 RESULTADO: PASS=38 FAIL=0
+
+[4/5] Executando Suite 4 (Verificacao Estatica R023 / RF / Pinagem)...
+=== SUITE 4: VERIFICACAO ESTATICA R023/RF/PINAGEM (/mnt/data/BOMBA_V51_27_R4_OP3_v3.ino) ===
+[PASS] R023-CRED-1: WIFI_SSID = nullptr
+[PASS] R023-CRED-2: WIFI_SENHA = nullptr
+[PASS] R023-CRED-3: TG_TOKEN = nullptr
+[PASS] R023-CRED-4: #define FASE_MIGRACAO ausente
+[PASS] RF-PIN-1: NSS=22, RST=32, DIO0=23
+[PASS] RF-PIN-2: SCK=5, MISO=18, MOSI=19
+[PASS] GPIO-PIN-1: PIN_LIGAR=26
+[PASS] GPIO-PIN-2: PIN_FREIO=27
+[PASS] RF-CFG-1: 433 MHz
+[PASS] RF-CFG-2: SF12
+[PASS] RF-CFG-3: BW 125 kHz
+[PASS] RF-CFG-4: CR 4/5
+[PASS] RF-CFG-5: SyncWord 0x12
+[PASS] RF-CFG-6: CRC OFF (caixa V26.76)
+[PASS] RF-CFG-7: RX_SINGLE preservado (sem LoRa.receive())
+[PASS] R023-HASH: carregarCredenciaisNVS identico a 3b78ed4
+[PASS] R023-HASH: autenticarFirmware identico a 3b78ed4
+[PASS] R023-HASH: obterAssinaturaBin identico a 3b78ed4
+[PASS] R023-HASH: otaGitHubNaRede identico a 3b78ed4
+[PASS] R023-HASH: enviarTelegramHTTPS identico a 3b78ed4
+[PASS] R023-HASH: consultarUpdates identico a 3b78ed4
+[PASS] R023-HASH: parseTelegram identico a 3b78ed4
+[PASS] R023-HASH: OTA_PUBKEY_PEM identico a 3b78ed4
+[PASS] R023-HASH: TECLADO_PRIVADO identico a 3b78ed4
+[PASS] R023-HASH: TECLADO_GRUPO identico a 3b78ed4
+[PASS] R023-HASH: BIN_GITHUB identico a 3b78ed4
+[PASS] R023-HASH: OTA_SIGNATURE_URL identico a 3b78ed4
+[PASS] R023-HASH: iniciarRadio identico a 3b78ed4
+[PASS] R023-HASH: tarefaRede identico a 3b78ed4
+[PASS] R023-HASH: despacharSaidaRede identico a 3b78ed4
+[PASS] R023-HASH: processarDrenagemRede identico a 3b78ed4
+[PASS] CTRL-1: controlador fisico real presente
+[PASS] CTRL-2: acionamento fisico sequenciado presente
+[PASS] OTA-1: verifyRollbackLater() preservado
+SUITE 4 RESULTADO: PASS=34 FAIL=0
+
+[5/5] Executando Suite 5 (Testes Unitarios Ponte Python /parar_cheio)...
+=== SUITE 5: TESTES DA PONTE PYTHON (/parar_cheio) ===
+[PASS] PY-1: PERMITIR_LIGAR_PYTHON desabilitado por padrao
+[PASS] PY-2: script nunca envia /desligar
+[PASS] PY-3: credenciais lidas apenas de variaveis de ambiente
+[PASS] PY-4: normalizacao remove acentos Unicode
+[PASS] PY-5: detecta CHEIA
+[PASS] PY-6: detecta CHEIO
+[PASS] PY-7: rejeita frase negativa (nao enviou)
+[PASS] PY-8: rejeita frase incerta (aguardando)
+[PASS] PY-9: nao dispara em MEIO
+[PASS] PY-10: primeiro CHEIO apos boot (mono=2s) envia /parar_cheio
+[PASS] PY-11: segundo CHEIO dentro de 30s bloqueado por cooldown
+[PASS] PY-12: CHEIO apos 30s envia /parar_cheio novamente
+[PASS] PY-13: mensagem > 20s ignorada
+[PASS] PY-14: mensagem sem data ignorada
+[PASS] PY-15: mensagem com data futura > 15s ignorada
+[PASS] PY-16: VAZIO nao envia /ligar no modo padrao
+[PASS] PY-17: VAZIO envia /ligar somente quando explicitamente habilitado
+SUITE 5 RESULTADO: PASS=17 FAIL=0
+
+============================================================
+TODAS AS 5 SUITES APROVADAS COM SUCESSO.
+============================================================
