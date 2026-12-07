@@ -1,12 +1,11 @@
 /*
-  BOMBA V51.27-R4-OP3 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-OP3-REMOTO - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base obrigatoria: commit 3b78ed4 (blob 2205bdc84e24be7e937fe50d872609b4e1327f09).
 
-  CANDIDATA OPERACIONAL OP3-v2 (revisao final): controlador real, automatico continuo,
-  permissoes de grupo (/ligar no AUTO com caixa VAZIA/MEIO sem alterar modo nem desarmar AUTO,
-  /desligar, /status, /auto, /automatico), isolamento total da excecao CHEIO do modo MANUAL,
-  alerta prioritario contextual ao grupo em TIMER MAXIMO, protocolo /parar_cheio Python,
-  persistencia fail-closed de autoModo/cicloAtivo na NVS e prioridade absoluta de falha grave.
+  OPERACIONAL OP3-REMOTO: base OP3-v3 + certificado de intervalos (sem espera fixa em OTA) +
+  reconhecimento remoto em 2 passos da trava de radio (/limpar_trava_radio -> /confirmar_limpar_radio
+  no privado, preservando historico e exigindo /rearmar) + contingencia remota para reset do SX1278
+  em ciclo (suspende LoRa, alerta privado, mantem timer/Python/desligar ativos e recupera em OFF).
   No grupo: sete botoes /ligar, /desligar, /status, /manual, /automatico, -5, +5.
   No privado: /diagnostico, /rearmar, /lora, OTA e configuracoes restritas ao administrador.
 
@@ -250,6 +249,13 @@ static bool radioPronto = false;
 // falhaRadioCorte: EXCLUSIVA para corte emergencial em ciclo (motorMux).
 // falhaRadioAtiva/falhaRadioFoiEmCiclo: rastreiam episodio de falha interna no loop
 // (inclusive em repouso OFF), desacopladas do corte em ciclo.
+// Contingencia remota (sem manutencao eletrica presencial do RA-02):
+// false = reset do SX1278 com bomba ja ligada nao corta aos 300ms; suspende LoRa,
+//         alerta o privado, mantem timer/Python (/parar_cheio)/desligar ativos,
+//         recupera o radio em OFF e bloqueia NOVAS partidas ate pacote fisico novo.
+// true  = modo estrito pos-manutencao (corte imediato + trava persistente radioCarga).
+static const bool CORTAR_MOTOR_FALHA_RADIO_EM_CICLO = false;
+static uint32_t falhasRadioEmCicloContingencia = 0; // contador RAM/boot
 static volatile bool falhaRadioCorte = false;
 static bool falhaRadioAtiva = false;
 static bool falhaRadioFoiEmCiclo = false;
@@ -381,6 +387,8 @@ uint32_t manualRestanteSeg() {
 static bool otaArduinoPronto = false;
 static bool confirmacaoOTA = false;
 static uint32_t confirmacaoOTAInicio = 0, confirmacaoOTAGeracao=0;
+static bool confirmacaoLimparRadio = false;
+static uint32_t confirmacaoLimparRadioInicio = 0, confirmacaoLimparRadioGeracao = 0;
 static long telegramId = 0, ultimoIdPersistido=0;
 static String ultimaRazao = "INICIALIZACAO";
 static String motivoBoot = "DESCONHECIDO";
@@ -503,7 +511,11 @@ void notificarAlerta(const String &texto) { enfileirarAlerta(TG_GRUPO, texto); }
 // NVS separada: contador duravel de reservas, gravado antes de qualquer pulso.
 static Preferences prefsProt;
 static bool protNvsOk = false, partidaEmAndamento = false;
-static uint32_t cortesRadioCarga = 0; // somente loop/setup; latch persistente apos corte
+static uint32_t cortesRadioCarga = 0; // historico monotono; somente loop/setup
+static uint32_t radioCargaReconhecida = 0; // ultima ocorrencia reconhecida
+static bool radioCargaPendente() {
+  return cortesRadioCarga == UINT32_MAX || cortesRadioCarga != radioCargaReconhecida;
+}
 static uint64_t auxiliarDesligaAte = 0;
 static uint32_t geracaoPartida = 0, reservasDuraveis = 0, abortadasProt = 0, partidasProt = 0;
 static uint64_t repousoAte = 0, entreAte = 0, bootAte = 0;
@@ -550,7 +562,7 @@ void agendarAutoNvsSobLock(uint8_t modo, bool permitirLimparFalhaGrave) {
   const bool falhaGraveAtiva = (autoNvsDesejado == AUTO_NVS_FALHA_GRAVE) ||
                                (autoModoNvs == AUTO_NVS_FALHA_GRAVE) ||
                                travaSeguranca ||
-                               (cortesRadioCarga != 0) ||
+                               (radioCargaPendente()) ||
                                falhaFatalSetup;
   if (falhaGraveAtiva && modo != AUTO_NVS_FALHA_GRAVE && !permitirLimparFalhaGrave) {
     if (autoModoNvs != AUTO_NVS_FALHA_GRAVE) {
@@ -682,7 +694,7 @@ uint64_t prazoPartidaSobLock(uint64_t agora) {
   return prazo;
 }
 bool anticiclagemSobLock(uint64_t agora) {
-  return !perfilProntoSoftware || !protNvsOk || autoNvsBloqueiaPartida || cortesRadioCarga!=0 || agora < prazoPartidaSobLock(agora);
+  return !perfilProntoSoftware || !protNvsOk || autoNvsBloqueiaPartida || radioCargaPendente() || agora < prazoPartidaSobLock(agora);
 }
 bool anticiclagemBloqueia() {
   portENTER_CRITICAL(&motorMux);
@@ -704,7 +716,7 @@ bool anticiclagemComando(uint32_t recebido, uint32_t dataTelegram, int64_t utc) 
   }
   const uint64_t chegada = agora >= idade ? agora-idade : 0;
   portENTER_CRITICAL(&motorMux);
-  const bool b = !perfilProntoSoftware || !protNvsOk || autoNvsBloqueiaPartida || cortesRadioCarga!=0 || partidaEmAndamento || chegada < prazoPartidaSobLock(agora);
+  const bool b = !perfilProntoSoftware || !protNvsOk || autoNvsBloqueiaPartida || radioCargaPendente() || partidaEmAndamento || chegada < prazoPartidaSobLock(agora);
   portEXIT_CRITICAL(&motorMux);
   return b;
 }
@@ -727,7 +739,7 @@ void certificarIntervalos() {
   portENTER_CRITICAL(&motorMux);
   const uint32_t res=reservasDuraveis;
   bool livre=perfilProntoSoftware && protNvsOk && !autoNvsBloqueiaPartida &&
-    !travaSeguranca && !falhaFatalSetup && cortesRadioCarga==0 &&
+    !travaSeguranca && !falhaFatalSetup && !radioCargaPendente() &&
     autoModoNvs!=AUTO_NVS_FALHA_GRAVE && !motorLigado && !partidaEmAndamento &&
     !sequenciaDesligamento && !tripAssincrono && cicloAtivoNvs==0 &&
     !autoNvsPendente && !bloqueioOTA && !otaGithubSolicitada && !otaEmCurso &&
@@ -771,6 +783,11 @@ void iniciarProtecaoBancada() {
     if (cortesRadioCarga == UINT32_MAX) protNvsOk = false;
   }
 
+  radioCargaReconhecida = 0;
+  if (protNvsOk && prefsProt.isKey("radioAck")) {
+    radioCargaReconhecida = prefsProt.getUInt("radioAck", UINT32_MAX);
+    if (radioCargaReconhecida == UINT32_MAX || radioCargaReconhecida > cortesRadioCarga) protNvsOk = false;
+  }
   if (protNvsOk && prefsProt.isKey("autoModo")) {
     const uint8_t lido = prefsProt.getUChar("autoModo", 255);
     if (lido > AUTO_NVS_FALHA_GRAVE) protNvsOk = false;
@@ -800,7 +817,7 @@ void iniciarProtecaoBancada() {
   if (protNvsOk &&
       (reservasDuraveis == 0 || (intervalosCert != UINT32_MAX &&
        intervalosCert == reservasDuraveis)) &&
-      cortesRadioCarga == 0 &&
+      !radioCargaPendente() &&
       !cicloAtivoBootDetectado &&
       autoModoNvs != AUTO_NVS_FALHA_GRAVE &&
       !resetGraveCpu &&
@@ -813,7 +830,7 @@ void iniciarProtecaoBancada() {
 
   // Distingue falha grave, queda com ciclo em aberto, parada intencional,
   // historico desconhecido e AUTO anterior seguro (em OFF).
-  if (!protNvsOk || cortesRadioCarga != 0 || autoModoNvs == AUTO_NVS_FALHA_GRAVE || resetGraveCpu) {
+  if (!protNvsOk || radioCargaPendente() || autoModoNvs == AUTO_NVS_FALHA_GRAVE || resetGraveCpu) {
     travaSeguranca = true;
     autoLoRaArmado = false;
     if (resetGraveCpu && protNvsOk && autoModoNvs != AUTO_NVS_FALHA_GRAVE) {
@@ -821,7 +838,7 @@ void iniciarProtecaoBancada() {
       autoNvsPendente = true;
     }
     origemEstadoBoot = resetGraveCpu ? "FALHA GRAVE CPU (PANIC/WDT)" :
-                       (cortesRadioCarga != 0 ? "CORTE RADIO EM CICLO" :
+                       (radioCargaPendente() ? "CORTE RADIO EM CICLO" :
                        (!protNvsOk ? "FALHA NVS PROT" : "FALHA GRAVE ANTERIOR"));
   } else if (cicloAtivoBootDetectado) {
     // Perda de energia/reboot durante ciclo ou antes de confirmar parada na NVS:
@@ -854,7 +871,7 @@ String diagnosticoAnticiclagem() {
   const uint64_t prazo=prazoPartidaSobLock(agora);
   const bool ok=protNvsOk && !autoNvsBloqueiaPartida, pend=partidaEmAndamento;
   const bool nvsAutoFalha=autoNvsFalhaAtiva;
-  const bool bootPronto=perfilProntoSoftware, travaRadio=cortesRadioCarga!=0;
+  const bool bootPronto=perfilProntoSoftware, travaRadio=radioCargaPendente();
   const uint32_t res=reservasDuraveis, abort=abortadasProt, part=partidasProt;
   const uint8_t origem=origemRepouso;
   const char* causa = travaRadio ? "TRAVA RADIO EM CICLO" : (!bootPronto ? "BOOT EM VERIFICACAO" : (!ok ? "NVS FALHA" : (pend ? "RESERVA" : (prazo<=agora ? "LIVRE" :
@@ -883,7 +900,7 @@ String motivoAnticiclagem() {
   const uint64_t prazo=prazoPartidaSobLock(agora);
   const bool ok=protNvsOk && !autoNvsBloqueiaPartida, pend=partidaEmAndamento;
   portEXIT_CRITICAL(&motorMux);
-  if (cortesRadioCarga) return "Corte radio em ciclo: NAO INSISTA. Partidas bloqueadas; /diagnostico.";
+  if (radioCargaPendente()) return "Corte radio em ciclo pendente de reconhecimento. Partidas bloqueadas; /diagnostico.";
   if (!perfilProntoSoftware) return "Verificacao de boot/rede pendente; partida bloqueada.";
   if (!ok) return "Anticiclagem: falha NVS; partida bloqueada.";
   if (pend) return "Anticiclagem: reserva em andamento.";
@@ -953,7 +970,7 @@ String diagnostico();
 
 String motivoRecusaPartida(bool permitirExcecaoManual = false) {
   if (motorLigado) return "A bomba ja esta ligada.";
-  if (cortesRadioCarga) return "Corte radio em ciclo: NAO INSISTA. Partidas bloqueadas; /diagnostico.";
+  if (radioCargaPendente()) return "Corte radio em ciclo pendente de reconhecimento. Partidas bloqueadas; /diagnostico.";
   if (!perfilProntoSoftware) return "Verificacao de boot/rede pendente; partida bloqueada.";
   if (anticiclagemBloqueia()) return motivoAnticiclagem();
   if (falhaFatalSetup) return "Falha fatal de inicializacao; partida bloqueada.";
@@ -1075,7 +1092,7 @@ bool desligarBomba(const String &motivo, bool notificarGrupo = true, bool desarm
 bool guardasPartidaSobLock(bool origemAuto = false, bool permitirExcecaoManual = false) {
   if (origemAuto && (!PARTIDA_AUTOMATICA_LORA || !autoLoRaArmado || modoManual)) return false;
   if (modoManual && !permitirExcecaoManual) return false;
-  return perfilProntoSoftware && !autoNvsBloqueiaPartida && cortesRadioCarga==0 && !motorLigado && !sequenciaDesligamento &&
+  return perfilProntoSoftware && !autoNvsBloqueiaPartida && !radioCargaPendente() && !motorLigado && !sequenciaDesligamento &&
     !travaSeguranca && !bloqueioOTA && !tripAssincrono && !otaEmCurso &&
     !otaGithubSolicitada && !otaArduinoEmCurso && !confirmacaoOTA && !falhaFatalSetup &&
     ultimoWifiOkMs!=0 && (uint32_t)(millis()-ultimoWifiOkMs)<=5000UL && nivelPermitePartida(permitirExcecaoManual);
@@ -1404,7 +1421,7 @@ String relatorioFormatado(const String &titulo, bool incluirBoot, uint32_t *seqC
   const uint32_t seq=seqEstadoMotor;
   if (seqCapturada) *seqCapturada=seq;
   const bool manual=modoManual, manualSobrepor=cicloSobreporCheio, armado=autoLoRaArmado, travada=travaSeguranca, fatal=falhaFatalSetup;
-  const bool bootPronto=perfilProntoSoftware, travaRadio=cortesRadioCarga!=0;
+  const bool bootPronto=perfilProntoSoftware, travaRadio=radioCargaPendente();
   const uint32_t manualSeg=manualRestanteSeg(), timer=timerEscolhidoMs;
   uint8_t origemNivel=0;
   const NivelCaixa nivel=nivelAtual(&origemNivel,venceNivel);
@@ -1581,7 +1598,7 @@ void supervisionarVazioTravado() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-BOOT0", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1590,7 +1607,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-OP3-BOOT0 - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R4-OP3-REMOTO - DIAGNOSTICO PRIVADO\n";
   s += "Motor (comando, sem feedback): " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
@@ -1600,7 +1617,7 @@ String diagnostico() {
   s += "Inicio/falhas/recuperacoes: " + String(tentativasRadio) + "/" +
        String(falhasRadio) + "/" + String(recuperacoesRadio) + "\n";
   s += "Nivel recente: " + String(nivelRecente() ? "SIM" : "NAO") + "\n";
-  s += "Silencio 90s: AVISO; radio OFF: bloqueia/recupera; ciclo: CORTE/TRAVA\n";
+  s += String("Radio em ciclo: ") + (CORTAR_MOTOR_FALHA_RADIO_EM_CICLO ? "CORTE/TRAVA" : "CONTINGENCIA (timer/Python)") + " | ev: " + String(falhasRadioEmCicloContingencia) + "\n";
   s += "Auto LoRa: " + String(PARTIDA_AUTOMATICA_LORA ? "DISPONIVEL" : "DESATIVADO") +
        " | Armado: " + String(autoLoRaArmado ? "SIM (continuo)" : "NAO (use /auto)") +
        " | NVS: " + String(nomeAutoModoNvs(autoModoNvs)) + "\n";
@@ -1608,7 +1625,7 @@ String diagnostico() {
   s += String("Portao software: ") + (perfilProntoSoftware ? "CONFIRMADO" : "BLOQUEADO") + "\n";
   s += "Boot OTA estado/erro/confirmacao: " + String(estadoImagemBoot) + "/" + String(erroEstadoImagem) + "/" + String(erroConfirmacaoImagem) + "\n";
   s += "Slot alternativo bootavel (API): " + String(!perfilProntoSoftware ? "NAO CONSULTADO" : (slotAlternativoBootavel ? "SIM" : "NAO")) + " (identidade nao validada)\n";
-  s += "Cortes radio em ciclo (NVS/RAM): " + String(cortesRadioCarga) + "\n";
+  s += "Cortes radio total/reconhecidos: " + String(cortesRadioCarga) + "/" + String(radioCargaReconhecida) + "\n";
   s += "Timer configurado: " + String(timerEscolhidoMs / 60000UL) +
        " min (persistente: " + String(prefsTimerPronta ? "SIM" : "NAO") + ")\n";
   s += "Protecao: " + String(travaSeguranca ? "TRAVADA" : "LIVRE") + "\n";
@@ -1631,7 +1648,7 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-OP3-BOOT0 - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-OP3-REMOTO - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
@@ -1800,25 +1817,34 @@ uint8_t amostrarRadio(uint8_t idx, uint32_t agora) {
   return saude;
 }
 
-// Separa falha recuperavel em repouso (OFF) de falha grave durante ciclo (ON).
-// Em repouso: bloqueia partidas via estadoRadio/radioExigePacote/falhaRadioAtiva sem
-// ativar travaSeguranca, sem limpar travas de outras falhas e sem desarmar AUTO.
-// Em ciclo: corta via avaliarCorteSobLock, trava, desarma AUTO e persiste radioCarga.
+// Separa falha recuperavel em repouso (OFF) de falha durante ciclo (ON).
+// - Em repouso (OFF): bloqueia partidas via estadoRadio/radioExigePacote/falhaRadioAtiva
+//   sem ativar travaSeguranca, sem limpar outras travas e sem desarmar AUTO.
+// - Em ciclo com CORTAR_MOTOR_FALHA_RADIO_EM_CICLO == true: corta imediatamente, trava,
+//   desarma AUTO e persiste radioCarga + FALHA_GRAVE.
+// - Em ciclo com CORTAR_MOTOR_FALHA_RADIO_EM_CICLO == false (contingencia remota):
+//   suspende LoRa, invalida nivelLoRa, alerta privado e mantem o ciclo sob timer/Python
+//   (/parar_cheio)/desligar; partidaEmAndamento ainda aborta via radio1/radio2 antes de
+//   GPIO26 LOW; novas partidas ficam bloqueadas ate recuperacao em OFF + novo pacote fisico.
 void confirmarFalhaRadio(uint8_t causa) {
   const bool novoEpisodio = !falhaRadioAtiva;
   falhaRadioAtiva=true;
   estadoRadio=RAD_FALHA; causaRadio=causa; radioExigePacote=true; radioAguardaRx=true;
   radioPronto=false; confirmacoesRadio=0; falhaDetectadaMs=millis();
   portENTER_CRITICAL(&motorMux);
+  const bool ligadaAgora=motorLigado;
   const bool radioEmCiclo=motorLigado || partidaEmAndamento || sequenciaDesligamento;
+  const bool cortarEmCiclo=radioEmCiclo && CORTAR_MOTOR_FALHA_RADIO_EM_CICLO;
   nivelLoRa.valido=false; ++geracaoNivel;
-  modoManual=false; inicioModoManualMs=0;
-  if (radioEmCiclo) {
+  if (motorLigado && !primeiraFalhaConfirmadaCicloFeita) {
+    primeiraFalhaConfirmadaCicloFeita=true; primeiraFalhaConfirmadaCicloMs=millis()-inicioMotorMs;
+  }
+  if (!ligadaAgora || cortarEmCiclo) {
+    modoManual=false; inicioModoManualMs=0;
+  }
+  if (cortarEmCiclo) {
     if (cortesRadioCarga<UINT32_MAX) ++cortesRadioCarga;
     falhaRadioCorte=true;
-    if (motorLigado && !primeiraFalhaConfirmadaCicloFeita) {
-      primeiraFalhaConfirmadaCicloFeita=true; primeiraFalhaConfirmadaCicloMs=millis()-inicioMotorMs;
-    }
     avaliarCorteSobLock(millis(),false);
     travaSeguranca=true;
     autoLoRaArmado=false;
@@ -1826,21 +1852,26 @@ void confirmarFalhaRadio(uint8_t causa) {
   }
   portEXIT_CRITICAL(&motorMux);
   totalVaziosConsecutivos=0; ultimoVazioAutoMs=0;
-  if (radioEmCiclo) {
+  if (cortarEmCiclo) {
     falhaRadioFoiEmCiclo=true;
     processarCortes();
-    // Depois do corte; nunca atrasar GPIO por flash. Sem rearme remoto.
+    // Depois do corte; nunca atrasar GPIO por flash.
     const bool salvo=protNvsOk && prefsProt.putUInt("radioCarga",cortesRadioCarga)==sizeof(uint32_t) &&
       prefsProt.getUInt("radioCarga",UINT32_MAX)==cortesRadioCarga;
     if (!salvo) { portENTER_CRITICAL(&motorMux); protNvsOk=false; portEXIT_CRITICAL(&motorMux); }
     sincronizarAutoNVS(true);
     enfileirarAlerta(TG_PRIVADO,"CORTE SX1278 EM CICLO: NAO INSISTA. Partidas bloqueadas; verifique a instalacao. /diagnostico");
+  } else if (radioEmCiclo && novoEpisodio) {
+    if (falhasRadioEmCicloContingencia<UINT32_MAX) ++falhasRadioEmCicloContingencia;
   }
   if (novoEpisodio) {
     episodiosRadio++;
-    if (radioEmCiclo) {
+    if (cortarEmCiclo) {
       enfileirarAlerta(TG_PRIVADO,"ALERTA SX1278 (EM CICLO): " + String(nomeCausaRadio()) +
         ". Motor cortado e protecao travada. /diagnostico");
+    } else if (radioEmCiclo) {
+      enfileirarAlerta(TG_PRIVADO,"ALERTA SX1278 EM CICLO (CONTINGENCIA REMOTA): " + String(nomeCausaRadio()) +
+        ". LoRa suspenso; ciclo segue sob timer/Python (/parar_cheio)/desligar. Novas partidas bloqueadas ate recuperacao OFF e novo pacote LoRa. /diagnostico");
     } else {
       enfileirarAlerta(TG_PRIVADO,"ALERTA SX1278 (EM REPOUSO): " + String(nomeCausaRadio()) +
         ". Partidas bloqueadas ate recuperacao OFF e novo pacote LoRa. /diagnostico");
@@ -2062,7 +2093,7 @@ void lerRadio() {
     radioExigePacote=false; falhaRadioAtiva=false; falhaRadioFoiEmCiclo=false; estadoRadio=RAD_OK;
     portENTER_CRITICAL(&motorMux);
     falhaRadioCorte=false;
-    const bool aindaTravada=travaSeguranca || cortesRadioCarga!=0;
+    const bool aindaTravada=travaSeguranca || radioCargaPendente();
     portEXIT_CRITICAL(&motorMux);
     recValidadaRadio++;
     // Recuperacao nunca aciona reles diretamente e nunca limpa travas de outras falhas.
@@ -2139,7 +2170,7 @@ bool rearmarSeguro(bool comandoAntigo) {
   if (!motorLigado && !partidaEmAndamento && !sequenciaDesligamento && !radioBloqueiaPartida() && nivelRecente() &&
       nivelAtual(nullptr,nullptr) != NIVEL_INDEFINIDO && !confirmacaoOTA && !otaGithubSolicitada &&
       !otaEmCurso && !otaArduinoEmCurso && !tripAssincrono && !falhaFatalSetup &&
-      perfilProntoSoftware && cortesRadioCarga==0 && protNvsOk) {
+      perfilProntoSoftware && !radioCargaPendente() && protNvsOk) {
     travaSeguranca=false;
     bloqueioOTA=false; // OTA terminada/falha recuperavel; nunca ativa
     modoManual=false; inicioModoManualMs=0; autoLoRaArmado=false;
@@ -2159,6 +2190,73 @@ bool rearmarSeguro(bool comandoAntigo) {
   }
   totalVaziosConsecutivos=0; ultimoVazioAutoMs=0;
   return true;
+}
+
+// Reconhecimento da trava persistente de corte de radio (radioAck = cortesRadioCarga).
+// Aceita canal local USB/Serial OU confirmacao remota em 2 passos no Telegram privado
+// (/limpar_trava_radio -> /confirmar_limpar_radio). Nunca liga o motor, preserva o
+// historico em cortesRadioCarga, persiste FALHA_GRAVE antes do ack e mantem a protecao
+// travada (exigindo /rearmar separado e respeitando integralmente a anticiclagem).
+static bool reconhecerCorteRadio(const char *origemTexto) {
+  portENTER_CRITICAL(&motorMux);
+  const uint32_t alvo = cortesRadioCarga;
+  const bool elegivel = radioCargaPendente() && alvo != UINT32_MAX &&
+      radioCargaReconhecida < alvo && protNvsOk && perfilProntoSoftware &&
+      travaSeguranca && !motorLigado && !partidaEmAndamento && !sequenciaDesligamento &&
+      !modoManual && !autoLoRaArmado && cicloAtivoNvs == 0 &&
+      !autoNvsBloqueiaPartida && !tripAssincrono && !otaOuFatalBloqueiaPartida() &&
+      loraRecenteParaAuto() && nivelAtual(nullptr,nullptr) != NIVEL_INDEFINIDO;
+  portEXIT_CRITICAL(&motorMux);
+  if (!elegivel || amostrarRadio(0,millis()) != SAUDE_OK) return false;
+
+  portENTER_CRITICAL(&motorMux);
+  agendarAutoNvsSobLock(AUTO_NVS_FALHA_GRAVE);
+  portEXIT_CRITICAL(&motorMux);
+  if (!sincronizarAutoNVS(true) || autoModoNvs != AUTO_NVS_FALHA_GRAVE) return false;
+
+  // Ainda bloqueada por FALHA_GRAVE, inclusive se houver reboot entre escritas.
+  const bool salvo = prefsProt.putUInt("radioAck",alvo) == sizeof(uint32_t) &&
+      prefsProt.getUInt("radioAck",UINT32_MAX) == alvo;
+  if (!salvo) {
+    portENTER_CRITICAL(&motorMux);
+    protNvsOk = false;
+    portEXIT_CRITICAL(&motorMux);
+    return false;
+  }
+  portENTER_CRITICAL(&motorMux);
+  radioCargaReconhecida = alvo;
+  portEXIT_CRITICAL(&motorMux);
+  enfileirarAlerta(TG_PRIVADO,"Reconhecimento do corte de radio registrado via " + String(origemTexto) +
+    " (" + String(cortesRadioCarga) + "/" + String(radioCargaReconhecida) +
+    "). Bomba OFF, AUTO desarmado e protecao ainda travada. Envie /rearmar no privado para liberar.");
+  return true;
+}
+
+// Canal USB/UART local preservado como contingencia presencial.
+static void manutencaoRadioSerial() {
+  static char linha[64] = {};
+  static uint8_t usados = 0;
+  static bool descartar = false;
+  static uint32_t ultimoByte = 0;
+  if (usados && (uint32_t)(millis()-ultimoByte)>5000UL) { usados=0; descartar=true; }
+  for (uint8_t i=0;i<32 && Serial.available()>0;i++) {
+    const int c=Serial.read();
+    if (c<0) break;
+    ultimoByte=millis();
+    if (c=='\r') { continue; }
+    if (c=='\n') {
+      linha[usados]='\0';
+      if (!descartar && strcmp(linha,"MANUTENCAO RADIO VERIFICADA LOCAL") == 0) {
+        Serial.println(reconhecerCorteRadio("Serial/USB local") ?
+            "Reconhecimento persistido. Motor OFF, AUTO desarmado; protecao mantida." :
+            "Reconhecimento negado. Verifique manutencao e diagnostico.");
+      }
+      usados=0; descartar=false;
+    } else if (!descartar) {
+      if (c<32 || c>126 || usados>=sizeof(linha)-1) descartar=true;
+      else linha[usados++]=(char)c;
+    }
+  }
 }
 
 // CHEIO atrasado nao renova nivel. Apenas preservar CHEIO ja confirmado e
@@ -2206,7 +2304,7 @@ void tratarComando(const ComandoRede &comando) {
   // Alias legivel para o botao AUTOMATICO no grupo.
   if (c == "/automatico") c = "/auto";
   const bool tripConsumido = processarCortes();
-  if ((c=="/ligar" || c=="/manual" || c=="/auto" || c=="/rearmar" || c.startsWith("/nivel ") || c.startsWith("/caixa ")) && comando.geracaoParada!=geracaoParadaRede) {
+  if ((c=="/ligar" || c=="/manual" || c=="/auto" || c=="/rearmar" || c=="/limpar_trava_radio" || c=="/confirmar_limpar_radio" || c.startsWith("/nivel ") || c.startsWith("/caixa ")) && comando.geracaoParada!=geracaoParadaRede) {
     enfileirar(comando.chat,"Comando anterior a parada; envie novamente."); return;
   }
   // Data original do Telegram + idade local. NTP valido: falha fechada nos
@@ -2310,7 +2408,47 @@ void tratarComando(const ComandoRede &comando) {
   } else if (c == "/rearmar") {
     if (rearmarSeguro(comandoAntigo))
       enfileirar(comando.chat, "Rearme aceito. Bomba parada, AUTO DESARMADO; anticiclagem intacta.");
+    else if (radioCargaPendente())
+      enfileirar(comando.chat, "Rearme negado: ha corte de radio em ciclo pendente de reconhecimento. Use /limpar_trava_radio no privado ou consulte /diagnostico.");
     else enfileirar(comando.chat, "Rearme negado. Verifique causa, relogio e /diagnostico.");
+  } else if (c == "/limpar_trava_radio") {
+    if (!privado || !comando.ehDono) return;
+    if (comandoAntigo) { enfileirar(comando.chat, "Comando expirado ou relogio UTC indisponivel; envie novamente."); return; }
+    if (!radioCargaPendente()) {
+      enfileirar(comando.chat, "Nao ha trava pendente de corte de radio em ciclo. Se a protecao estiver travada, use /rearmar.");
+      return;
+    }
+    if (motorLigado || partidaEmAndamento || sequenciaDesligamento || otaOuFatalBloqueiaPartida() ||
+        !perfilProntoSoftware || !protNvsOk || !loraRecenteParaAuto() || nivelAtual(nullptr,nullptr) == NIVEL_INDEFINIDO) {
+      enfileirar(comando.chat, "Reconhecimento indisponivel agora: exige bomba OFF, boot confirmado, NVS OK e LoRa validado com pacote recente (<45s). /diagnostico");
+      return;
+    }
+    confirmacaoLimparRadio = true;
+    confirmacaoLimparRadioInicio = millis();
+    confirmacaoLimparRadioGeracao = comando.geracaoParada;
+    enfileirar(comando.chat, "Reconhecimento remoto do corte de radio preparado (historico " + String(cortesRadioCarga) +
+      " preservado; bomba segue travada ate /rearmar). Confirme em 60s digitando /confirmar_limpar_radio ou cancele com /cancelar_limpar_radio.");
+  } else if (c == "/confirmar_limpar_radio") {
+    if (!privado || !comando.ehDono) return;
+    const bool dentroPrazo = confirmacaoLimparRadio && !comandoAntigo &&
+        comando.geracaoParada == geracaoParadaRede &&
+        comando.geracaoParada == confirmacaoLimparRadioGeracao &&
+        (uint32_t)(millis() - confirmacaoLimparRadioInicio) <= PRAZO_CONFIRMA_OTA_MS;
+    confirmacaoLimparRadio = false;
+    if (!dentroPrazo) {
+      enfileirar(comando.chat, "Confirmacao de reconhecimento expirada ou invalida. Envie /limpar_trava_radio novamente.");
+      return;
+    }
+    if (reconhecerCorteRadio("Telegram privado (remoto)")) {
+      enfileirar(comando.chat, "Trava de radio reconhecida (" + String(cortesRadioCarga) + "/" + String(radioCargaReconhecida) +
+        "). Bomba OFF, AUTO desarmado e protecao ainda travada. Envie /rearmar agora e depois /auto.");
+    } else {
+      enfileirar(comando.chat, "Reconhecimento remoto negado: verifique se LoRa esta OK/recente (<45s), bomba OFF e /diagnostico.");
+    }
+  } else if (c == "/cancelar_limpar_radio") {
+    if (!privado || !comando.ehDono) return;
+    confirmacaoLimparRadio = false;
+    enfileirar(comando.chat, "Reconhecimento de trava de radio cancelado.");
 
   } else if (c == "-5" || c == "-5 min" || c == "/tempo -5" || c == "/tempo -5min") {
     ajustarTimer5Min(false, comando.chat, comandoAntigo);
@@ -2339,7 +2477,7 @@ void tratarComando(const ComandoRede &comando) {
       enfileirar(comando.chat, "Partida automatica LoRa desativada no firmware.");
       return;
     }
-    if (cortesRadioCarga != 0) {
+    if (radioCargaPendente()) {
       enfileirar(comando.chat, "AUTO negado: corte de radio em ciclo. Consulte /diagnostico no privado.");
       return;
     }
@@ -2354,7 +2492,7 @@ void tratarComando(const ComandoRede &comando) {
     portENTER_CRITICAL(&motorMux);
     const bool armar = comando.geracaoParada == geracaoParadaRede && !tripAssincrono &&
                        !travaSeguranca && !otaOuFatalBloqueiaPartida() &&
-                       cortesRadioCarga == 0 && protNvsOk && !autoNvsBloqueiaPartida &&
+                       !radioCargaPendente() && protNvsOk && !autoNvsBloqueiaPartida &&
                        autoModoNvs != AUTO_NVS_FALHA_GRAVE && autoNvsDesejado != AUTO_NVS_FALHA_GRAVE;
     if (armar) {
       autoLoRaArmado = true;
@@ -2465,6 +2603,7 @@ void tratarComando(const ComandoRede &comando) {
     }
   } else if (c == "/cancelar_ota") {
     confirmacaoOTA = false;
+    confirmacaoLimparRadio = false;
     enfileirar(comando.chat, "Atualizacao cancelada.");
   }
 }
@@ -3058,7 +3197,9 @@ bool processarUpdateRede(const String &j, bool drenando) {
                                         comandoNormalizado == "+5" ||
                                         comandoNormalizado == "/atualizar" ||
                                         comandoNormalizado == "/confirmar_ota" ||
-                                        comandoNormalizado == "/rearmar" || comandoNormalizado == "/lora";
+                                        comandoNormalizado == "/rearmar" || comandoNormalizado == "/lora" ||
+                                        comandoNormalizado == "/limpar_trava_radio" ||
+                                        comandoNormalizado == "/confirmar_limpar_radio";
             const uint32_t recebidoRedeMs=millis();
             // Parada intencional (/desligar): prioridade imediata, desarma AUTO e persiste PARADA_INT.
             if (eParada) { solicitarParadaRede(chat == TG_PRIVADO); if (!persistirIdRede()) Serial.println("[NVS] lastTG parada nao persistido"); return false; }
@@ -3187,7 +3328,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-OP3 CANDIDATA OPERACIONAL. Boot OFF; verificacao de software pendente.");
+  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO OPERACIONAL. Boot OFF; verificacao de software pendente.");
   Serial.println("[BOOT] Estado inicial: " + String(origemEstadoBoot) + " | boot sem espera fixa");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
@@ -3307,6 +3448,7 @@ void loop() {
   supervisionarComplemento();
   supervisionarVazioTravado();
   supervisionarRadio();
+  manutencaoRadioSerial();
 
   // V51.13: evitar criar String em cada passagem do loop (2 ms).
   // Consultar estado de IP/Telegram somente enquanto houver avisos pendentes.
@@ -3316,7 +3458,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-BOOT0-CAND",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
@@ -3360,5 +3502,8 @@ void loop() {
   if (confirmacaoOTA &&
       (uint32_t)(millis()-confirmacaoOTAInicio) > PRAZO_CONFIRMA_OTA_MS)
     confirmacaoOTA = false;
+  if (confirmacaoLimparRadio &&
+      (uint32_t)(millis()-confirmacaoLimparRadioInicio) > PRAZO_CONFIRMA_OTA_MS)
+    confirmacaoLimparRadio = false;
   delay(2);
 }
