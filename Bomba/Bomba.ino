@@ -1,11 +1,10 @@
 /*
-  BOMBA V51.27-R4-OP3-REMOTO-IMEDIATO - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-OP3-REMOTO-REC - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base obrigatoria: commit 3b78ed4 (blob 2205bdc84e24be7e937fe50d872609b4e1327f09).
 
-  OPERACIONAL OP3-REMOTO: base OP3-v3 + certificado de intervalos (sem espera fixa em OTA) +
-  reconhecimento remoto em 2 passos da trava de radio (/limpar_trava_radio -> /confirmar_limpar_radio
-  no privado, preservando historico e exigindo /rearmar) + contingencia remota para reset do SX1278
-  em ciclo (suspende LoRa, alerta privado, mantem timer/Python/desligar ativos e recupera em OFF).
+  OPERACIONAL OP3-REMOTO-REC: base OP3-REMOTO-IMEDIATO (boot sem espera fixa, reconhecimento remoto
+  em 2 passos da trava de radio) + recuperacao automatica do SX1278 em ciclo apos 5s da partida
+  quando em contingencia remota, retomando leitura LoRa e corte por LORA CHEIO no mesmo ciclo.
   No grupo: sete botoes /ligar, /desligar, /status, /manual, /automatico, -5, +5.
   No privado: /diagnostico, /rearmar, /lora, OTA e configuracoes restritas ao administrador.
 
@@ -1389,8 +1388,11 @@ void supervisionarAlertas() {
 void supervisionar() {
   processarCortes();
   supervisionarAlertas();
-  // Politica de perda de nivel durante bombeamento mantida (R013).
-  if (motorLigado && !nivelRecente()) {
+  // Politica de perda de nivel durante bombeamento mantida (R013):
+  // alerta de >90s dispara apenas quando a idade real do ultimo nivel valido excede 90s.
+  const bool nivelExpirou90s = ultimoNivelAtualizadoMs == 0 ||
+      (uint32_t)(millis() - ultimoNivelAtualizadoMs) > MAX_IDADE_NIVEL_MS;
+  if (motorLigado && !nivelRecente() && nivelExpirou90s) {
     if (!avisoNivelAntigoEnviado && (!tentouAvisoNivel || (uint32_t)(millis()-ultimoAvisoNivelTentativaMs)>=3000UL)) {
       tentouAvisoNivel=true; ultimoAvisoNivelTentativaMs=millis();
       avisoNivelAntigoEnviado = enfileirarAlerta(TG_PRIVADO,
@@ -1587,7 +1589,7 @@ void supervisionarVazioTravado() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-IMEDIATO", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-REC", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1596,7 +1598,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-OP3-REMOTO-IMEDIATO - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R4-OP3-REMOTO-REC - DIAGNOSTICO PRIVADO\n";
   s += "Motor (comando, sem feedback): " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
@@ -1606,7 +1608,7 @@ String diagnostico() {
   s += "Inicio/falhas/recuperacoes: " + String(tentativasRadio) + "/" +
        String(falhasRadio) + "/" + String(recuperacoesRadio) + "\n";
   s += "Nivel recente: " + String(nivelRecente() ? "SIM" : "NAO") + "\n";
-  s += String("Radio em ciclo: ") + (CORTAR_MOTOR_FALHA_RADIO_EM_CICLO ? "CORTE/TRAVA" : "CONTINGENCIA (timer/Python)") + " | ev: " + String(falhasRadioEmCicloContingencia) + "\n";
+  s += String("Radio em ciclo: ") + (CORTAR_MOTOR_FALHA_RADIO_EM_CICLO ? "CORTE/TRAVA" : "REC AUTO 5s + timer/Python") + " | ev: " + String(falhasRadioEmCicloContingencia) + "\n";
   s += "Auto LoRa: " + String(PARTIDA_AUTOMATICA_LORA ? "DISPONIVEL" : "DESATIVADO") +
        " | Armado: " + String(autoLoRaArmado ? "SIM (continuo)" : "NAO (use /auto)") +
        " | NVS: " + String(nomeAutoModoNvs(autoModoNvs)) + "\n";
@@ -1637,7 +1639,7 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-OP3-REMOTO-IMEDIATO - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-OP3-REMOTO-REC - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
@@ -1715,8 +1717,10 @@ void atualizarNivel(const String &valor) {
 // ====== RADIO RA-02 SX1278 - SEM INICIALIZACAO EM LOOP ======
 // Sem chamadas SPI em tarefa HTTPS; evita disputar o periférico.
 bool iniciarRadio() {
-  if (motorLigado || partidaEmAndamento || sequenciaDesligamento || bloqueioOTA || otaEmCurso ||
-      otaGithubSolicitada || otaArduinoEmCurso || confirmacaoOTA) return false;
+  const bool permiteEmCiclo = !CORTAR_MOTOR_FALHA_RADIO_EM_CICLO && motorLigado &&
+      (uint32_t)(millis() - inicioMotorMs) >= 5000UL;
+  if ((motorLigado && !permiteEmCiclo) || partidaEmAndamento || sequenciaDesligamento ||
+      bloqueioOTA || otaEmCurso || otaGithubSolicitada || otaArduinoEmCurso || confirmacaoOTA) return false;
   // Nao usar LoRa.end(): escreve modo LoRa mesmo se o banco estiver em FSK.
   // SPI.end + reset fisico (mesma sequencia R2) reinicializa o periferico.
   SPI.end();
@@ -1860,7 +1864,7 @@ void confirmarFalhaRadio(uint8_t causa) {
         ". Motor cortado e protecao travada. /diagnostico");
     } else if (radioEmCiclo) {
       enfileirarAlerta(TG_PRIVADO,"ALERTA SX1278 EM CICLO (CONTINGENCIA REMOTA): " + String(nomeCausaRadio()) +
-        ". LoRa suspenso; ciclo segue sob timer/Python (/parar_cheio)/desligar. Novas partidas bloqueadas ate recuperacao OFF e novo pacote LoRa. /diagnostico");
+        ". Reinicio automatico do radio em 5s; ciclo segue sob timer/Python (/parar_cheio)/desligar. /diagnostico");
     } else {
       enfileirarAlerta(TG_PRIVADO,"ALERTA SX1278 (EM REPOUSO): " + String(nomeCausaRadio()) +
         ". Partidas bloqueadas ate recuperacao OFF e novo pacote LoRa. /diagnostico");
@@ -1912,7 +1916,7 @@ bool verificarRadioAntesParse(uint32_t agora) {
 // Falha interna sempre exige pacote fisico posterior.
 bool iniciarRadioVerificado(bool exigirPacote) {
   if (!iniciarRadio()) { confirmarFalhaRadio(SAUDE_INIT); return false; }
-  const uint8_t saude=amostrarRadio(0,millis());
+  const uint8_t saude=amostrarRadio(motorLigado ? 1 : 0, millis());
   if (saude!=SAUDE_OK) { falhasRadio++; confirmarFalhaRadio(saude); return false; }
   radioPronto=true;
   radioExigePacote = radioExigePacote || exigirPacote;
@@ -1930,8 +1934,12 @@ uint32_t intervaloSilencioRadio(uint8_t etapa) {
   return etapa==0 ? 120000UL : etapa==1 ? 300000UL : 900000UL;
 }
 bool podeRecuperarRadio(uint32_t agora, bool manual) {
-  if (motorLigado || partidaEmAndamento || sequenciaDesligamento || bloqueioOTA || otaEmCurso ||
-      otaGithubSolicitada || otaArduinoEmCurso || confirmacaoOTA || estadoRadio==RAD_SUSPEITO) return false;
+  const bool recEmCicloPermitida = !CORTAR_MOTOR_FALHA_RADIO_EM_CICLO && motorLigado &&
+      (estadoRadio==RAD_FALHA || radioExigePacote) &&
+      (uint32_t)(agora - inicioMotorMs) >= 5000UL;
+  if ((motorLigado && !recEmCicloPermitida) || partidaEmAndamento || sequenciaDesligamento ||
+      bloqueioOTA || otaEmCurso || otaGithubSolicitada || otaArduinoEmCurso ||
+      confirmacaoOTA || estadoRadio==RAD_SUSPEITO) return false;
   if ((uint32_t)(agora-ultimoInicioRadioMs)<ESPERA_REC_RADIO_MS) return false;
   if (manual && recTotalFeita && (uint32_t)(agora-ultimaRecRadioMs)<30000UL) return false;
   const bool falha=estadoRadio==RAD_FALHA;
@@ -2035,6 +2043,23 @@ void lerRadio() {
     Serial.println("[LORA] Primeiro pacote VALIDO: " + String(dados));
   }
   registrarNivelFonte(false,cheio ? NIVEL_CHEIO : meio ? NIVEL_MEIO : NIVEL_VAZIO);
+  if (recuperado) {
+    radioExigePacote=false; falhaRadioAtiva=false; falhaRadioFoiEmCiclo=false; estadoRadio=RAD_OK;
+    portENTER_CRITICAL(&motorMux);
+    falhaRadioCorte=false;
+    const bool aindaTravada=travaSeguranca || radioCargaPendente();
+    portEXIT_CRITICAL(&motorMux);
+    recValidadaRadio++;
+    // Recuperacao nunca aciona reles diretamente e nunca limpa travas de outras falhas.
+    totalVaziosConsecutivos=0; ultimoVazioAutoMs=0;
+    if (foiFalha) {
+      if (aindaTravada || foiEmCiclo) {
+        enfileirarAlerta(TG_PRIVADO,"SX1278: configuracao e novo pacote validados. Protecao permanece travada. /diagnostico");
+      } else {
+        enfileirarAlerta(TG_PRIVADO,"SX1278: falha recuperada e novo pacote validado. Operacao normal restabelecida. /diagnostico");
+      }
+    }
+  }
   if (cheio) {
     // Desligamento normal por caixa cheia mantem o automatico continuo armado.
     totalVaziosConsecutivos = 0;
@@ -2075,23 +2100,6 @@ void lerRadio() {
       if (totalVaziosConsecutivos >= 2 && loraRecenteParaAuto() && permiteLigar(false)) {
         totalVaziosConsecutivos=0; ultimoVazioAutoMs=0;
         ligarBomba(false,0,0,geracaoAuto,true,false);
-      }
-    }
-  }
-  if (recuperado) {
-    radioExigePacote=false; falhaRadioAtiva=false; falhaRadioFoiEmCiclo=false; estadoRadio=RAD_OK;
-    portENTER_CRITICAL(&motorMux);
-    falhaRadioCorte=false;
-    const bool aindaTravada=travaSeguranca || radioCargaPendente();
-    portEXIT_CRITICAL(&motorMux);
-    recValidadaRadio++;
-    // Recuperacao nunca aciona reles diretamente e nunca limpa travas de outras falhas.
-    totalVaziosConsecutivos=0; ultimoVazioAutoMs=0;
-    if (foiFalha) {
-      if (aindaTravada || foiEmCiclo) {
-        enfileirarAlerta(TG_PRIVADO,"SX1278: configuracao e novo pacote validados. Protecao permanece travada. /diagnostico");
-      } else {
-        enfileirarAlerta(TG_PRIVADO,"SX1278: falha em repouso recuperada e novo pacote validado. Operacao normal restabelecida. /diagnostico");
       }
     }
   }
@@ -2390,7 +2398,7 @@ void tratarComando(const ComandoRede &comando) {
       enfileirar(comando.chat, ok ? (radioExigePacote ? "RA-02 configurado; exige novo pacote. /diagnostico" : "RA-02 configurado; nivel anterior nao renovado. /diagnostico") :
                  "RA-02 nao validado. Use /diagnostico.");
     } else if (privado) {
-      enfileirar(comando.chat,motorLigado || partidaEmAndamento ? "Reinicio radio negado: bomba em ciclo." :
+      enfileirar(comando.chat,partidaEmAndamento || (motorLigado && (CORTAR_MOTOR_FALHA_RADIO_EM_CICLO || (estadoRadio!=RAD_FALHA && !radioExigePacote))) ? "Reinicio radio negado: bomba em ciclo (radio OK ou modo estrito)." :
         (bloqueioOTA || otaEmCurso || otaGithubSolicitada || otaArduinoEmCurso || confirmacaoOTA ? "Reinicio radio negado: OTA." :
         "Reinicio radio negado: cadencia ou estado suspeito. /diagnostico"));
     }
@@ -3317,7 +3325,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO-IMEDIATO OPERACIONAL. Boot OFF; verificacao de software pendente.");
+  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO-REC OPERACIONAL. Boot OFF; verificacao de software pendente.");
   Serial.println("[BOOT] Estado inicial: " + String(origemEstadoBoot) + " | boot sem espera fixa");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
@@ -3447,7 +3455,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-IMEDIATO",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-REC",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
