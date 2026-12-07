@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.27-R4-OP3-REMOTO - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-OP3-REMOTO-IMEDIATO - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base obrigatoria: commit 3b78ed4 (blob 2205bdc84e24be7e937fe50d872609b4e1327f09).
 
   OPERACIONAL OP3-REMOTO: base OP3-v3 + certificado de intervalos (sem espera fixa em OTA) +
@@ -760,10 +760,13 @@ void certificarIntervalos() {
 void iniciarProtecaoBancada() {
   const uint64_t agora = agoraMonoMs();
 
-  repousoAte = agora + REPOUSO_MS;
-  bootAte = agora; // Nenhuma espera artificial; portao de software permanece obrigatorio.
-  entreAte = agora + ENTRE_PARTIDAS_MS;
-  bootCurtoAplicado = false;
+  // Sem espera de 20 min ou 10 min no boot: permite partida imediata apos confirmar
+  // Wi-Fi, Telegram, NVS e LoRa. Anticiclagem normal (10 min OFF / 20 min entre
+  // partidas / 3 em 60 min) continua atuando apos cada partida/parada real em execucao.
+  repousoAte = agora;
+  bootAte = agora;
+  entreAte = agora;
+  bootCurtoAplicado = true;
   intervalosCert = UINT32_MAX;
   proximaCertJanela = 0;
   autoModoNvs = AUTO_NVS_DESCONHECIDO;
@@ -811,22 +814,8 @@ void iniciarProtecaoBancada() {
                               razaoReset == ESP_RST_TASK_WDT ||
                               razaoReset == ESP_RST_WDT);
 
-  // Partida sem espera fixa em reset SW: sem reserva OU intervalos cumpridos
-  // comprovados pelo certificado persistido com o contador atual.
-  // Nunca usar certificado para liberar ciclo em aberto ou falha grave.
-  if (protNvsOk &&
-      (reservasDuraveis == 0 || (intervalosCert != UINT32_MAX &&
-       intervalosCert == reservasDuraveis)) &&
-      !radioCargaPendente() &&
-      !cicloAtivoBootDetectado &&
-      autoModoNvs != AUTO_NVS_FALHA_GRAVE &&
-      !resetGraveCpu &&
-      razaoReset == ESP_RST_SW) {
-    repousoAte = agora;
-    entreAte = agora;
-    bootAte = agora;
-    bootCurtoAplicado = true;
-  }
+  // Boot imediato ativo por determinacao do proprietario: nenhuma espera de 20 min no boot.
+  // Falhas graves, radioCarga pendente e ciclo em aberto continuam tratados abaixo.
 
   // Distingue falha grave, queda com ciclo em aberto, parada intencional,
   // historico desconhecido e AUTO anterior seguro (em OFF).
@@ -888,7 +877,7 @@ String diagnosticoAnticiclagem() {
   if (travaRadio && !ok) t += " | NVS FALHA";
   if (travaRadio && !bootPronto) t += " | BOOT EM VERIFICACAO";
   t += " | reservas NVS: " + String(res) + " | comandos de partida: " + String(part) + " | abortadas: " + String(abort);
-  t += "\nBoot efetivo: " + String("sem espera fixa; ") + String(bootCurtoAplicado ? "intervalos ja cumpridos" : "intervalos anteriores desconhecidos: conservador 20 min") + " | estado: " + String(origemEstadoBoot);
+  t += "\nBoot efetivo: liberacao imediata (sem espera de boot) | estado: " + String(origemEstadoBoot);
   t += "\nNVS autoModo: " + String(nomeAutoModoNvs(autoModoNvs)) + (nvsAutoFalha ? " (FALHA GRAVACAO)" : " (OK)") + " | cicloAtivo: " + String(cicloAtivoNvs) + " | erros: " + String(errosAutoNvs);
   t += "\nJanela provisoria NAO validada: " + String(ativos) + "/" + String(LIMITE_PARTIDAS) + " em 60 min; OFF 10 min; entre partidas 20 min.";
   t += "\nAlertas aceitos TG/falhas (RAM): " + String(__atomic_load_n(&alertasEntregues,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&alertasPerdidos,__ATOMIC_RELAXED)) + " | comandos descartados: " + String(__atomic_load_n(&comandosDescartados,__ATOMIC_RELAXED));
@@ -1598,7 +1587,7 @@ void supervisionarVazioTravado() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-IMEDIATO", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1607,7 +1596,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-OP3-REMOTO - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R4-OP3-REMOTO-IMEDIATO - DIAGNOSTICO PRIVADO\n";
   s += "Motor (comando, sem feedback): " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
@@ -1648,7 +1637,7 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-OP3-REMOTO - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-OP3-REMOTO-IMEDIATO - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
@@ -3328,7 +3317,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO OPERACIONAL. Boot OFF; verificacao de software pendente.");
+  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO-IMEDIATO OPERACIONAL. Boot OFF; verificacao de software pendente.");
   Serial.println("[BOOT] Estado inicial: " + String(origemEstadoBoot) + " | boot sem espera fixa");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
@@ -3458,7 +3447,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-IMEDIATO",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
