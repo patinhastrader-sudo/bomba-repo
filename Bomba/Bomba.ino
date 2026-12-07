@@ -529,6 +529,10 @@ static bool tentouAutoNvs = false;
 static bool alertaAutoNvsEnviado = false;
 static uint8_t ultimoAlvoAlertaNvs = 255;
 static bool bootCurtoAplicado = false;
+// Certificado de janela vazia vinculado ao contador monotono de reservas.
+// Nao representa nivel, autorizacao AUTO nem limpeza de falha.
+static uint32_t janelaVaziaCert = UINT32_MAX;
+static uint64_t proximaCertJanela = 0;
 static const char* origemEstadoBoot = "HISTORICO DESCONHECIDO";
 
 const char* nomeAutoModoNvs(uint8_t modo) {
@@ -713,8 +717,31 @@ void registrarParadaSobLock(bool abortada, bool desarmarAuto = true) {
   partidaEmAndamento=false; cicloSobreporCheio=false; ++geracaoPartida;
   if (desarmarAuto) autoLoRaArmado=false;
 }
-// O contador em NVS e monotono. Se faltar energia apos reserva, conta como
-// tentativa. Toda inicializacao espera janela inteira, sem reconstruir por UTC.
+// Certificar somente quando todos os prazos E todas as reservas venceram,
+// com saidas comandadas OFF e sem ciclo pendente. Escritor exclusivo: loop.
+// A proxima reserva duravel muda o contador antes de qualquer GPIO ativo,
+// invalidando automaticamente o certificado antigo, inclusive em reboot.
+void certificarJanelaVazia() {
+  const uint64_t agora=agoraMonoMs();
+  if (agora < proximaCertJanela) return;
+  portENTER_CRITICAL(&motorMux);
+  const uint32_t res=reservasDuraveis;
+  bool livre=perfilProntoSoftware && protNvsOk && !autoNvsBloqueiaPartida &&
+    !travaSeguranca && !falhaFatalSetup && cortesRadioCarga==0 &&
+    autoModoNvs!=AUTO_NVS_FALHA_GRAVE && !motorLigado && !partidaEmAndamento &&
+    !sequenciaDesligamento && !tripAssincrono && cicloAtivoNvs==0 &&
+    !autoNvsPendente && !bloqueioOTA && !otaGithubSolicitada && !otaEmCurso &&
+    !otaArduinoEmCurso && agora>=prazoPartidaSobLock(agora);
+  for(uint8_t i=0;i<qtdJanela;i++)
+    if(agora<partidasJanela[i] || agora-partidasJanela[i]<JANELA_PARTIDAS_MS) livre=false;
+  portEXIT_CRITICAL(&motorMux);
+  if(!livre || janelaVaziaCert==res || res==UINT32_MAX) return;
+  proximaCertJanela=agora+60000ULL;
+  if(prefsProt.putUInt("janelaVazia",res)==sizeof(uint32_t) &&
+     prefsProt.getUInt("janelaVazia",UINT32_MAX)==res) janelaVaziaCert=res;
+}
+// Historico sem certificado continua conservador; nenhum credito por UTC.
+// O contador em NVS e monotono. Uma reserva invalida o certificado antigo.
 
 void iniciarProtecaoBancada() {
   const uint64_t agora = agoraMonoMs();
@@ -723,6 +750,8 @@ void iniciarProtecaoBancada() {
   bootAte = agora + JANELA_PARTIDAS_MS;
   entreAte = agora + ENTRE_PARTIDAS_MS;
   bootCurtoAplicado = false;
+  janelaVaziaCert = UINT32_MAX;
+  proximaCertJanela = 0;
   autoModoNvs = AUTO_NVS_DESCONHECIDO;
 
   protNvsOk = prefsProt.begin("bombaProt", false);
@@ -732,6 +761,9 @@ void iniciarProtecaoBancada() {
     if (reservasDuraveis == UINT32_MAX) protNvsOk = false;
   }
 
+  if (protNvsOk && prefsProt.isKey("janelaVazia")) {
+    janelaVaziaCert = prefsProt.getUInt("janelaVazia", UINT32_MAX);
+  }
   if (protNvsOk && prefsProt.isKey("radioCarga")) {
     cortesRadioCarga = prefsProt.getUInt("radioCarga", UINT32_MAX);
     if (cortesRadioCarga == UINT32_MAX) protNvsOk = false;
@@ -760,10 +792,12 @@ void iniciarProtecaoBancada() {
                               razaoReset == ESP_RST_TASK_WDT ||
                               razaoReset == ESP_RST_WDT);
 
-  // Boot curto condicional preservado (3b78ed4): antes da primeira reserva registrada,
-  // sem ciclo em aberto, sem falha grave anterior/CPU, sem corte de radio e em ESP_RST_SW.
+  // Boot curto em reset SW: primeira reserva ainda inexistente OU janela
+  // vazia comprovada pelo certificado persistido com o contador atual.
+  // Nunca usar certificado para liberar ciclo em aberto ou falha grave.
   if (protNvsOk &&
-      reservasDuraveis == 0 &&
+      (reservasDuraveis == 0 || (janelaVaziaCert != UINT32_MAX &&
+       janelaVaziaCert == reservasDuraveis)) &&
       cortesRadioCarga == 0 &&
       !cicloAtivoBootDetectado &&
       autoModoNvs != AUTO_NVS_FALHA_GRAVE &&
@@ -835,7 +869,7 @@ String diagnosticoAnticiclagem() {
   if (travaRadio && !ok) t += " | NVS FALHA";
   if (travaRadio && !bootPronto) t += " | BOOT EM VERIFICACAO";
   t += " | reservas NVS: " + String(res) + " | comandos de partida: " + String(part) + " | abortadas: " + String(abort);
-  t += "\nBoot efetivo: " + String(bootCurtoAplicado ? "condicional 30 s (ESP_RST_SW sem reservas/falhas)" : "conservador 60 min") + " | estado: " + String(origemEstadoBoot);
+  t += "\nBoot efetivo: " + String(bootCurtoAplicado ? "condicional 30 s (ESP_RST_SW; sem reservas ou janela certificada; sem falhas)" : "conservador 60 min") + " | estado: " + String(origemEstadoBoot);
   t += "\nNVS autoModo: " + String(nomeAutoModoNvs(autoModoNvs)) + (nvsAutoFalha ? " (FALHA GRAVACAO)" : " (OK)") + " | cicloAtivo: " + String(cicloAtivoNvs) + " | erros: " + String(errosAutoNvs);
   t += "\nJanela provisoria NAO validada: " + String(ativos) + "/" + String(LIMITE_PARTIDAS) + " em 60 min; OFF 10 min; entre partidas 20 min.";
   t += "\nAlertas aceitos TG/falhas (RAM): " + String(__atomic_load_n(&alertasEntregues,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&alertasPerdidos,__ATOMIC_RELAXED)) + " | comandos descartados: " + String(__atomic_load_n(&comandosDescartados,__ATOMIC_RELAXED));
@@ -3265,6 +3299,7 @@ void loop() {
     portEXIT_CRITICAL(&motorMux);
   }
   sincronizarAutoNVS(false);
+  certificarJanelaVazia();
   lerRadio();
   supervisionarTransicaoPendente();
   supervisionarComplemento();
@@ -3279,7 +3314,7 @@ void loop() {
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
     if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
+      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-BOOT-CAND",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
       { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
