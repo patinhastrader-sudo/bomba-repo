@@ -1,5 +1,5 @@
 /*
-  BOMBA V51.27-R4-OP3-REMOTO-REC - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
+  BOMBA V51.27-R4-OP3-REMOTO-REC3 - RA-02 (TIMER SEM CORTE POR AUSENCIA LORA) (NVS + OTA ASSINADA) SX1278 + PYTHON/TELEGRAM + GITHUB OTA
   Base obrigatoria: commit 3b78ed4 (blob 2205bdc84e24be7e937fe50d872609b4e1327f09).
 
   OPERACIONAL OP3-REMOTO-REC: base OP3-REMOTO-IMEDIATO (boot sem espera fixa, reconhecimento remoto
@@ -191,12 +191,21 @@ static const char* TECLADO_GRUPO = R"KBD({"keyboard":[
  ["-5","+5"]
  ],"resize_keyboard":true,"is_persistent":true})KBD";
 
-struct MsgRede { char chat[24]; char texto[1024]; bool snapshot; uint32_t seqEstado; uint64_t expiraMonoMs; uint32_t geracaoNivelMsg; };
+enum : uint8_t {
+  COMP_NENHUM = 0,
+  COMP_POS_PARADA = 1,
+  COMP_BOOT_NIVEL = 2,
+  COMP_BOOT_ONLINE = 3
+};
+struct MsgRede { char chat[24]; char texto[1024]; bool snapshot; uint8_t tipoComplemento; uint32_t seqEstado; uint64_t expiraMonoMs; uint32_t geracaoNivelMsg; };
 struct ComandoRede { char chat[24]; char texto[80]; uint32_t recebidoMs; uint32_t dataTelegram; uint32_t geracaoParada; bool ehDono; };
 // R070/OP3: prototipos explicitos apos os tipos, para o preprocessador Arduino.
 void solicitarCheioRede(const ComandoRede &cmd);
 void solicitarParadaCheioRede(bool privado);
 bool snapshotObsoleto(const MsgRede &msg);
+void reabrirComplementoDescartado(const MsgRede &msg, bool postAmbiguo);
+void confirmarComplementoEnviado(const MsgRede &msg);
+void notificarComplementoDescartadoFalha(const MsgRede &msg, bool permanente);
 void tratarComando(const ComandoRede &comando);
 void agendarAutoNvsSobLock(uint8_t modo, bool permitirLimparFalhaGrave = false);
 bool sincronizarAutoNVS(bool forcarAgora = false);
@@ -393,8 +402,17 @@ static String ultimaRazao = "INICIALIZACAO";
 static String motivoBoot = "DESCONHECIDO";
 static bool bootPrivadoEnfileirado = false;
 static bool bootGrupoEnfileirado = false;
+static volatile bool bootGrupoSemNivel = false; // protegido por motorMux
 static bool primeiroPacoteAvisoPendente = false;
-static bool primeiroPacoteCapturado = false;
+static volatile bool primeiroPacoteGrupoPendente = false; // protegido por motorMux
+static volatile bool primeiroPacoteGrupoEmVoo = false; // protegido por motorMux
+static volatile bool primeiroPacoteGrupoEntregue = false; // protegido por motorMux
+static volatile bool primeiroPacoteCapturado = false; // escrito sob motorMux
+static uint8_t reaberturasPrimeiroGrupo = 0; // protegido por motorMux
+static constexpr uint8_t MAX_REABERTURAS_BOOT_GRUPO = 8;
+static constexpr uint64_t PRAZO_BOOT_NIVEL_GRUPO_MS = 1800000ULL;
+static uint32_t ultimaTentativaPrimeiroGrupoMs = 0;
+static bool tentouPrimeiroGrupo = false;
 static String primeiroPacoteTexto = "";
 static volatile uint32_t statusGrupoProcessados = 0;
 static volatile bool telegramSincronizado = false;
@@ -1487,8 +1505,8 @@ String relatorio() {
 
 // Um canal para ambas as transicoes; status no canal normal tambem tem seq.
 // A perda de snapshot e contabilizada, sem condicionar a parada ao envio.
-bool enfileirarSnapshot(const char* chat, const String &texto, uint32_t seq, bool prioritario, uint64_t expira=0, uint32_t genNivel=0) {
-  MsgRede msg={}; msg.snapshot=true; msg.seqEstado=seq; msg.expiraMonoMs=expira; msg.geracaoNivelMsg=genNivel;
+bool enfileirarSnapshot(const char* chat, const String &texto, uint32_t seq, bool prioritario, uint64_t expira=0, uint32_t genNivel=0, uint8_t tipoComp=COMP_NENHUM) {
+  MsgRede msg={}; msg.snapshot=true; msg.tipoComplemento=tipoComp; msg.seqEstado=seq; msg.expiraMonoMs=expira; msg.geracaoNivelMsg=genNivel;
   snprintf(msg.chat,sizeof(msg.chat),"%s",chat);
   QueueHandle_t fila=prioritario ? filaAlertas : filaSaida;
   if (!fila || texto.length()>=sizeof(msg.texto)) {
@@ -1544,6 +1562,74 @@ void reabrirComplementoNaoEnviado(uint32_t seq) {
     aguardaNivelPosParada=true;
   portEXIT_CRITICAL(&motorMux);
 }
+// Chamado pelo Core 0 quando um snapshot complementar e descartado por obsolescencia
+// (mudanca de estado/ciclo, nova geracao de nivel ou expiracao de validade).
+void reabrirComplementoDescartado(const MsgRede &msg, bool postAmbiguo) {
+  portENTER_CRITICAL(&motorMux);
+  if (msg.tipoComplemento == COMP_POS_PARADA) {
+    if (!postAmbiguo && msg.expiraMonoMs && msg.seqEstado == episodioSeq &&
+        msg.seqEstado == seqEstadoMotor && !motorLigado && agoraMonoMs() <= episodioAte)
+      aguardaNivelPosParada = true;
+  } else if (msg.tipoComplemento == COMP_BOOT_NIVEL) {
+    primeiroPacoteGrupoEmVoo = false;
+    if (!primeiroPacoteGrupoEntregue && agoraMonoMs() <= PRAZO_BOOT_NIVEL_GRUPO_MS &&
+        reaberturasPrimeiroGrupo < MAX_REABERTURAS_BOOT_GRUPO) {
+      reaberturasPrimeiroGrupo++;
+      primeiroPacoteGrupoPendente = true;
+    }
+  } else if (msg.tipoComplemento == COMP_BOOT_ONLINE) {
+    bootGrupoSemNivel = true;
+    if (primeiroPacoteCapturado && !primeiroPacoteGrupoEntregue && !primeiroPacoteGrupoEmVoo &&
+        agoraMonoMs() <= PRAZO_BOOT_NIVEL_GRUPO_MS &&
+        reaberturasPrimeiroGrupo < MAX_REABERTURAS_BOOT_GRUPO) {
+      reaberturasPrimeiroGrupo++;
+      primeiroPacoteGrupoPendente = true;
+    }
+  }
+  portEXIT_CRITICAL(&motorMux);
+}
+// Chamado pelo Core 0 somente apos HTTP 200 confirmado no Telegram.
+void confirmarComplementoEnviado(const MsgRede &msg) {
+  if (msg.tipoComplemento == COMP_NENHUM) return;
+  portENTER_CRITICAL(&motorMux);
+  if (msg.tipoComplemento == COMP_BOOT_NIVEL) {
+    primeiroPacoteGrupoEmVoo = false;
+    primeiroPacoteGrupoEntregue = true;
+    primeiroPacoteGrupoPendente = false;
+    bootGrupoSemNivel = false;
+  } else if (msg.tipoComplemento == COMP_BOOT_ONLINE) {
+    if (!bootGrupoSemNivel) {
+      primeiroPacoteGrupoEntregue = true;
+      primeiroPacoteGrupoPendente = false;
+    }
+  }
+  portEXIT_CRITICAL(&motorMux);
+}
+// Chamado pelo Core 0 quando a mensagem esgota tentativas na rede e e descartada.
+// Erros permanentes (400/401/403/404) nao reabrem; falhas transitorias (Wi-Fi/WAN/429/5xx)
+// reabrem o aviso pos-boot dentro do prazo e limite de reaberturas.
+void notificarComplementoDescartadoFalha(const MsgRede &msg, bool permanente) {
+  if (msg.tipoComplemento == COMP_NENHUM) return;
+  portENTER_CRITICAL(&motorMux);
+  if (msg.tipoComplemento == COMP_BOOT_NIVEL) {
+    primeiroPacoteGrupoEmVoo = false;
+    if (!permanente && !primeiroPacoteGrupoEntregue &&
+        agoraMonoMs() <= PRAZO_BOOT_NIVEL_GRUPO_MS &&
+        reaberturasPrimeiroGrupo < MAX_REABERTURAS_BOOT_GRUPO) {
+      reaberturasPrimeiroGrupo++;
+      primeiroPacoteGrupoPendente = true;
+    }
+  } else if (msg.tipoComplemento == COMP_BOOT_ONLINE) {
+    bootGrupoSemNivel = true;
+    if (!permanente && primeiroPacoteCapturado && !primeiroPacoteGrupoEntregue &&
+        !primeiroPacoteGrupoEmVoo && agoraMonoMs() <= PRAZO_BOOT_NIVEL_GRUPO_MS &&
+        reaberturasPrimeiroGrupo < MAX_REABERTURAS_BOOT_GRUPO) {
+      reaberturasPrimeiroGrupo++;
+      primeiroPacoteGrupoPendente = true;
+    }
+  }
+  portEXIT_CRITICAL(&motorMux);
+}
 void supervisionarComplemento() {
   portENTER_CRITICAL(&motorMux);
   const uint64_t agora=agoraMonoMs();
@@ -1561,7 +1647,7 @@ void supervisionarComplemento() {
   const bool enviar=aguardaNivelPosParada && episodioSeq==episodio && seqEstadoMotor==episodio && !motorLigado && agoraMonoMs()<=episodioAte;
   if (enviar) aguardaNivelPosParada=false;
   portEXIT_CRITICAL(&motorMux);
-  if (enviar && !enfileirarSnapshot(TG_GRUPO,texto,seq,true,vence<limite ? vence : limite,gen))
+  if (enviar && !enfileirarSnapshot(TG_GRUPO,texto,seq,true,vence<limite ? vence : limite,gen,COMP_POS_PARADA))
     reabrirComplementoNaoEnviado(seq);
 }
 
@@ -1589,7 +1675,7 @@ void supervisionarVazioTravado() {
 }
 
 String relatorioInicializacaoPrivado() {
-  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-REC", true);
+  return relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-REC3", true);
 }
 
 String relatorioInicializacaoGrupo() {
@@ -1598,7 +1684,7 @@ String relatorioInicializacaoGrupo() {
 
 // Diagnosticos SEMPRE enviados apenas ao chat privado.
 String diagnostico() {
-  String s = "BOMBA V51.27-R4-OP3-REMOTO-REC - DIAGNOSTICO PRIVADO\n";
+  String s = "BOMBA V51.27-R4-OP3-REMOTO-REC3 - DIAGNOSTICO PRIVADO\n";
   s += "Motor (comando, sem feedback): " + String(motorLigado ? "LIGADO" : "DESLIGADO") + "\n";
   s += "Relatorios obsoletos/perdidos: " + String(__atomic_load_n(&relatoriosObsoletosDescartados,__ATOMIC_RELAXED)) + "/" + String(__atomic_load_n(&relatoriosPerdidos,__ATOMIC_RELAXED)) + "\n";
   s += "LoRa: " + String(nomeEstadoRadio()) + (radioAguardaRx ? " (RX pendente)" : "") + "\n";
@@ -1639,7 +1725,7 @@ String diagnostico() {
 
 // Telemetria separada para nao ultrapassar MsgRede::texto (1024 bytes).
 String diagnosticoRadio() {
-  String s = "SX1278 V51.27-R4-OP3-REMOTO-REC - RAM/boot\n";
+  String s = "SX1278 V51.27-R4-OP3-REMOTO-REC3 - RAM/boot\n";
   char linha[320];
   for (unsigned i=0; i<2; ++i) {
     const AmostraRadio &a = diagRadio[i];
@@ -2034,7 +2120,11 @@ void lerRadio() {
   ultimoRSSI = LoRa.packetRssi();
   ultimoSNR = LoRa.packetSnr();
   if (!primeiroPacoteCapturado) {
+    portENTER_CRITICAL(&motorMux);
     primeiroPacoteCapturado = true;
+    if (!primeiroPacoteGrupoEntregue && !primeiroPacoteGrupoEmVoo)
+      primeiroPacoteGrupoPendente = true;
+    portEXIT_CRITICAL(&motorMux);
     primeiroPacoteAvisoPendente = true;
     primeiroPacoteTexto = "📡 <b>PRIMEIRO SINAL LORA DETECTADO!</b>\n";
     primeiroPacoteTexto += "Nivel: " + String(dados) +
@@ -3101,24 +3191,27 @@ void despacharSaidaRede() {
   uint32_t &intervalo = possuiAlerta ? intervaloAlerta : intervaloReenvio;
   bool &postAmbiguo=possuiAlerta ? alertaPostAmbiguo : normalPostAmbiguo;
   if (tem && snapshotObsoleto(msg)) {
-    if (msg.expiraMonoMs && !postAmbiguo) reabrirComplementoNaoEnviado(msg.seqEstado);
+    reabrirComplementoDescartado(msg, postAmbiguo);
     __atomic_add_fetch(&relatoriosObsoletosDescartados,1U,__ATOMIC_RELAXED);
     tem=false;
   }
   if (tem && (!limite429Ativo || (uint32_t)(millis()-ultimo429)>=INTERVALO_REENVIO_429_MS) && (uint32_t)(millis()-ultimo)>=intervalo) {
     ultimo=millis(); int httpEnvio=-1;
+    const bool wifiAntes = (WiFi.status() == WL_CONNECTED);
     if (enviarTelegramHTTPS(msg,&httpEnvio)) {
       if (possuiAlerta) __atomic_add_fetch(&alertasEntregues,1U,__ATOMIC_RELAXED);
+      confirmarComplementoEnviado(msg);
       tem=false;
     } else {
       ++tent;
-      if (httpEnvio!=429 && httpEnvio!=400 && httpEnvio!=401 && httpEnvio!=403 && httpEnvio!=404) postAmbiguo=true;
+      if (wifiAntes && httpEnvio!=429 && httpEnvio!=400 && httpEnvio!=401 && httpEnvio!=403 && httpEnvio!=404) postAmbiguo=true;
       const bool permanente=httpEnvio==400 || httpEnvio==401 || httpEnvio==403 || httpEnvio==404;
       if (httpEnvio==429) { limite429Ativo=true; ultimo429=millis(); }
       intervalo=httpEnvio==429 ? INTERVALO_REENVIO_429_MS : INTERVALO_REENVIO_TELEGRAM_MS;
       if (permanente || tent>=MAX_TENTATIVAS_TELEGRAM) {
         if (msg.snapshot) __atomic_add_fetch(&relatoriosPerdidos,1U,__ATOMIC_RELAXED);
         if (possuiAlerta) __atomic_add_fetch(&alertasPerdidos,1U,__ATOMIC_RELAXED);
+        notificarComplementoDescartadoFalha(msg, permanente);
         Serial.printf("[TELEGRAM] Mensagem descartada: HTTP=%d, tentativas=%u\n",httpEnvio,(unsigned)tent);
         tem=false;
       }
@@ -3325,7 +3418,7 @@ void setup() {
   iniciarProtecaoBancada();
   Serial.begin(115200);
   motivoBoot = descreverMotivoBoot();
-  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO-REC OPERACIONAL. Boot OFF; verificacao de software pendente.");
+  Serial.println("[BOOT] V51.27-R4-OP3-REMOTO-REC3 OPERACIONAL. Boot OFF; verificacao de software pendente.");
   Serial.println("[BOOT] Estado inicial: " + String(origemEstadoBoot) + " | boot sem espera fixa");
   Serial.println("[BOOT] Motivo: " + motivoBoot);
   ultimoLoopMs = millis();
@@ -3449,18 +3542,66 @@ void loop() {
 
   // V51.13: evitar criar String em cada passagem do loop (2 ms).
   // Consultar estado de IP/Telegram somente enquanto houver avisos pendentes.
-  // Primeiro envia boot privado, depois online no grupo; primeiro pacote no privado.
-  if (!bootPrivadoEnfileirado || !bootGrupoEnfileirado || primeiroPacoteAvisoPendente) {
+  // Primeiro envia boot privado, depois online no grupo; primeiro pacote no privado
+  // e atualizacao do nivel da caixa no grupo caso o SISTEMA ONLINE tenha saido sem nivel.
+  if (!bootPrivadoEnfileirado || !bootGrupoEnfileirado || primeiroPacoteAvisoPendente || primeiroPacoteGrupoPendente) {
     const bool redePronta = WiFi.status() == WL_CONNECTED &&
                             WiFi.localIP() != IPAddress(0, 0, 0, 0) &&
                             telegramSincronizado;
-    if (redePronta && !bootPrivadoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-REC",true,&seq); bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false); }
-    if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado)
-      { uint32_t seq=0; String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq); bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false); }
+    if (redePronta && !bootPrivadoEnfileirado) {
+      uint32_t seq=0;
+      String texto=relatorioFormatado("SISTEMA ONLINE - V51.27-R4-OP3-REMOTO-REC3",true,&seq);
+      bootPrivadoEnfileirado=enfileirarSnapshot(TG_PRIVADO,texto,seq,false);
+    }
+    if (redePronta && bootPrivadoEnfileirado && !bootGrupoEnfileirado) {
+      uint32_t seq=0; bool semNivelBoot=false;
+      String texto=relatorioFormatado("SISTEMA ONLINE",false,&seq,&semNivelBoot);
+      portENTER_CRITICAL(&motorMux);
+      bootGrupoSemNivel=semNivelBoot;
+      portEXIT_CRITICAL(&motorMux);
+      bootGrupoEnfileirado=enfileirarSnapshot(TG_GRUPO,texto,seq,false,0,0,COMP_BOOT_ONLINE);
+      if (!bootGrupoEnfileirado) {
+        portENTER_CRITICAL(&motorMux);
+        bootGrupoSemNivel=true;
+        portEXIT_CRITICAL(&motorMux);
+      }
+    }
     if (redePronta && bootPrivadoEnfileirado && primeiroPacoteAvisoPendente) {
       if (enfileirar(TG_PRIVADO, primeiroPacoteTexto))
         primeiroPacoteAvisoPendente = false;
+    }
+    if (redePronta && bootGrupoEnfileirado && primeiroPacoteGrupoPendente) {
+      portENTER_CRITICAL(&motorMux);
+      const uint64_t agoraBoot=agoraMonoMs();
+      if (agoraBoot > PRAZO_BOOT_NIVEL_GRUPO_MS) primeiroPacoteGrupoPendente = false;
+      const bool prontoBootNivel = primeiroPacoteGrupoPendente && !primeiroPacoteGrupoEmVoo &&
+                                   !primeiroPacoteGrupoEntregue && bootGrupoSemNivel &&
+                                   nivelAtual(nullptr, nullptr) != NIVEL_INDEFINIDO;
+      portEXIT_CRITICAL(&motorMux);
+      if (prontoBootNivel && filaSaida && uxQueueSpacesAvailable(filaSaida) &&
+          (!tentouPrimeiroGrupo || (uint32_t)(millis() - ultimaTentativaPrimeiroGrupoMs) >= 3000UL)) {
+        tentouPrimeiroGrupo = true;
+        ultimaTentativaPrimeiroGrupoMs = millis();
+        uint32_t seq=0, gen=0; bool semNivel=false; uint64_t vence=0;
+        // Usa o estado e seq atuais (inclusive se um ciclo ja iniciou antes do envio).
+        String texto=relatorioFormatado("NIVEL DA CAIXA ATUALIZADO",false,&seq,&semNivel,&vence,&gen);
+        if (!semNivel && vence) {
+          portENTER_CRITICAL(&motorMux);
+          const bool enviarBoot = primeiroPacoteGrupoPendente && !primeiroPacoteGrupoEmVoo &&
+                                  !primeiroPacoteGrupoEntregue && bootGrupoSemNivel;
+          if (enviarBoot) {
+            primeiroPacoteGrupoPendente = false;
+            primeiroPacoteGrupoEmVoo = true;
+          }
+          portEXIT_CRITICAL(&motorMux);
+          if (enviarBoot && !enfileirarSnapshot(TG_GRUPO,texto,seq,false,vence,gen,COMP_BOOT_NIVEL)) {
+            portENTER_CRITICAL(&motorMux);
+            primeiroPacoteGrupoEmVoo = false;
+            if (!primeiroPacoteGrupoEntregue) primeiroPacoteGrupoPendente = true;
+            portEXIT_CRITICAL(&motorMux);
+          }
+        }
+      }
     }
   }
   if (WiFi.status() == WL_CONNECTED && !otaArduinoPronto) {
